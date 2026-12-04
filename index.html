@@ -5,6 +5,19 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
 <title>vadrine</title>
 
+<script>
+/* СВЯТКОВИЙ (НОВОРІЧНИЙ) РЕЖИМ.  true — увімкнено за замовчуванням, false — вимкнено для всіх (перемикач сховається).
+   Для перегляду: додайте до посилання ?theme=ny або ?theme=classic. Вибір користувача зберігається. */
+window.NY_DEFAULT = true;
+(function () {
+  try {
+    var q = new URLSearchParams(location.search).get('theme'), saved = localStorage.getItem('vad_theme');
+    var on = (q === 'ny' || q === 'classic') ? q === 'ny' : (window.NY_DEFAULT ? saved !== 'classic' : false);
+    if (on) document.documentElement.classList.add('ny');
+  } catch (e) { if (window.NY_DEFAULT) document.documentElement.classList.add('ny'); }
+})();
+</script>
+
 <!-- Офіційний скрипт Telegram Web App (не змінювати) -->
 <script src="https://telegram.org/js/telegram-web-app.js"></script>
 
@@ -339,6 +352,95 @@ button:focus-visible, input:focus-visible { outline: 2px solid var(--gold); outl
 .toast.show { opacity: 1; transform: translate(-50%, 0); }
 
 @media (prefers-reduced-motion: reduce) { * { transition-duration: .01s !important; animation-duration: .01s !important; } }
+
+/* =====================================================================
+   NEW YEAR THEME — святковий режим. Усі правила нижче діють лише під html.ny,
+   тому без цього класу вигляд лишається повністю звичайним. (Виняток: #snow та .ny-toggle.)
+   Палітра: хвойний зелений + тепле золото + ягідно-червоний + іній; контраст тексту збережено.
+   ===================================================================== */
+html.ny {
+  --bg: #07120d; --surface: #0f1e17; --surface-2: #172a20; --line: rgba(220, 238, 228, .10);
+  --text: #f6f0e4; --muted: #9db3a8; --gold: #d6b25e; --gold-2: #f2dc9b; --wine: #7a1f2b;
+}
+
+/* шапка: гірлянда з вогників під нижнім краєм + тонка золота лінія */
+.ny .sticky-top { background: rgba(7, 18, 13, .9); border-bottom-color: rgba(214, 178, 94, .30); }
+.ny .sticky-top::after {
+  content: ""; position: absolute; left: 0; right: 0; bottom: -7px; height: 7px; pointer-events: none;
+  background:
+    radial-gradient(circle at 8px 3px, #e0505e 2.4px, transparent 3.1px) 0 0 / 54px 7px repeat-x,
+    radial-gradient(circle at 26px 3px, #f2dc9b 2.4px, transparent 3.1px) 0 0 / 54px 7px repeat-x,
+    radial-gradient(circle at 44px 3px, #3fae7c 2.4px, transparent 3.1px) 0 0 / 54px 7px repeat-x;
+}
+.ny .brand::before { content: "\2744\FE0E"; margin-right: .55em; font-size: .52em; letter-spacing: 0; vertical-align: .32em; color: var(--gold-2); }
+.ny .catalog-head h2::after { content: " \2726"; font-size: .55em; color: var(--gold); vertical-align: .3em; }
+
+/* бейдж кошика, кнопки, банер */
+.ny .badge { background: linear-gradient(135deg, #c4303c, #a3202f); color: #fff; }
+.ny .btn-gold { background: linear-gradient(135deg, #f2dc9b, #d6b25e 55%, #b88a3a); box-shadow: 0 8px 22px rgba(214, 178, 94, .28); }
+.ny .oc-track-btn { background: linear-gradient(135deg, #f2dc9b, #d6b25e); }
+.ny .promo-banner { background: linear-gradient(135deg, rgba(214, 178, 94, .16), rgba(122, 31, 43, .34)); border-color: rgba(214, 178, 94, .5); }
+.ny .tabbar { background: rgba(7, 18, 13, .94); border-top-color: rgba(214, 178, 94, .26); }
+.ny .sheet { border-top-color: rgba(214, 178, 94, .35); }
+.ny .backdrop { background: rgba(2, 10, 6, .74); }
+
+/* картки товарів: золота тонка рамка + маленька сніжинка на фото */
+.ny .card { border-color: rgba(214, 178, 94, .16); }
+.ny .card-img { background: linear-gradient(160deg, var(--surface-2), #0b1812); }
+.ny .card:not(.soldout) .card-img::after {
+  content: "\2744\FE0E"; position: absolute; top: 8px; right: 8px; z-index: 2; width: 24px; height: 24px; display: grid; place-items: center;
+  font-size: 13px; line-height: 1; color: var(--gold-2); background: rgba(7, 18, 13, .62); border: 1px solid rgba(214, 178, 94, .35);
+  border-radius: 50%; pointer-events: none;
+}
+.ny .card.skeleton .card-img { background: linear-gradient(100deg, var(--surface-2) 30%, #1f3328 50%, var(--surface-2) 70%); background-size: 200% 100%; }
+.ny .prod-slide { background: linear-gradient(160deg, var(--surface-2), #0b1812); }
+.ny .prod-price::after {
+  content: "\1F381  ідея для подарунка"; margin-left: 12px; padding: 4px 11px; font-family: var(--font-body); font-size: 12px; font-weight: 700;
+  letter-spacing: .02em; color: var(--gold-2); border: 1px solid rgba(214, 178, 94, .38); border-radius: 999px; vertical-align: middle;
+}
+
+/* Колесо Фортуни: святковий ободок із лампочками, що мерехтять, і кольори секторів */
+.ny .wheel-card { background: linear-gradient(135deg, var(--surface), #12281e); border-color: rgba(214, 178, 94, .35); }
+.ny .wf-wheel::after, .ny .mini-wheel::after {
+  content: ""; position: absolute; inset: -3.5%; border-radius: 50%; pointer-events: none;
+  background:
+    repeating-conic-gradient(from 0deg, #f2dc9b 0 2.2deg, transparent 2.2deg 10deg),
+    repeating-conic-gradient(from 5deg, #e0505e 0 2.2deg, transparent 2.2deg 10deg);
+  -webkit-mask: radial-gradient(farthest-side, transparent calc(100% - 6px), #000 calc(100% - 5px));
+          mask: radial-gradient(farthest-side, transparent calc(100% - 6px), #000 calc(100% - 5px));
+  animation: ny-twinkle 2.4s ease-in-out infinite;
+}
+.ny .wheel-full { background: radial-gradient(circle at 50% 46%, rgba(214, 178, 94, .20), transparent 58%), radial-gradient(circle at 50% 112%, rgba(31, 90, 70, .5), transparent 60%), var(--bg); }
+.ny .wf-result { border-color: rgba(214, 178, 94, .55); }
+.ny .wheel-svg path { stroke: #07120d; }
+.ny .wheel-svg path[data-code="TRY_AGAIN"]   { fill: #cfe0dc; } .ny .wheel-svg g[data-code="TRY_AGAIN"]   { fill: #10281d; }
+.ny .wheel-svg path[data-code="WESTWOOD"]    { fill: #8a2432; } .ny .wheel-svg g[data-code="WESTWOOD"]    { fill: #fff3e6; }
+.ny .wheel-svg path[data-code="VAD10"]       { fill: #c9a45c; } .ny .wheel-svg g[data-code="VAD10"]       { fill: #1a1306; }
+.ny .wheel-svg path[data-code="SECOND20"]    { fill: #1f5a46; } .ny .wheel-svg g[data-code="SECOND20"]    { fill: #f4efe4; }
+.ny .wheel-svg path[data-code="VAD15"]       { fill: #efe6d2; } .ny .wheel-svg g[data-code="VAD15"]       { fill: #1a1306; }
+.ny .wheel-svg path[data-code="FREESHIP600"] { fill: #143b2e; } .ny .wheel-svg g[data-code="FREESHIP600"] { fill: #f4efe4; }
+
+/* гра */
+.ny .arena { background: #0a1712; border-color: rgba(214, 178, 94, .4); }
+.ny .g-overlay { background: rgba(7, 18, 13, .86); }
+
+/* легкий сніг: лише transform/opacity, pointer-events: none — свайпи, прокрутка і кнопки не страждають */
+#snow { display: none; position: fixed; inset: 0; z-index: 55; overflow: hidden; pointer-events: none; contain: strict; }
+.ny #snow { display: block; }
+#snow i { position: absolute; top: 0; left: var(--x); width: var(--s); height: var(--s); border-radius: 50%; background: #fff; opacity: var(--o); animation: ny-fall var(--d) linear var(--dl) infinite; }
+#snow.paused i { animation-play-state: paused; }
+html:has(#screenGame.active) #snow { display: none; }      /* у грі сніг вимкнено, щоб не відбирати кадри в Matter.js */
+@keyframes ny-fall { from { transform: translate3d(0, -6vh, 0); } to { transform: translate3d(var(--sw), 106vh, 0); } }
+@keyframes ny-twinkle { 0%, 100% { opacity: 1; } 50% { opacity: .5; } }
+
+/* перемикач святкового вигляду (внизу каталогу) */
+.ny-toggle { display: block; margin: 6px auto 0; padding: 10px 16px; border-radius: 999px; color: var(--muted); font-size: 12.5px; font-weight: 700; }
+.ny-toggle:active { color: var(--text); }
+
+@media (prefers-reduced-motion: reduce) {
+  #snow { display: none !important; }
+  .ny .wf-wheel::after, .ny .mini-wheel::after { animation: none; }
+}
 </style>
 </head>
 <body>
@@ -383,6 +485,7 @@ button:focus-visible, input:focus-visible { outline: 2px solid var(--gold); outl
 
   <div class="catalog-head"><h2>Каталог</h2><span>Нова колекція</span></div>
   <div id="grid" class="grid"></div>
+  <button id="nyToggle" class="ny-toggle" type="button" aria-pressed="true" hidden>❄ Вимкнути святковий вигляд</button>
 </section>
 
 <!-- ============ КАРТКА ТОВАРУ ============ -->
@@ -551,6 +654,8 @@ button:focus-visible, input:focus-visible { outline: 2px solid var(--gold); outl
     <button id="wfDone" class="btn-gold">До покупок</button>
   </div>
 </div>
+
+<div id="snow" aria-hidden="true"></div>
 
 <div id="toast" class="toast"></div>
 
@@ -763,6 +868,7 @@ function buildWheel(svg) {
     const path = document.createElementNS(SVGNS, 'path');
     path.setAttribute('d', `M${CX} ${CY} L${x0} ${y0} A${R} ${R} 0 0 1 ${x1} ${y1} Z`);
     path.setAttribute('fill', p.bg);
+    path.setAttribute('data-code', p.code);
     path.setAttribute('stroke', '#0a0a0c'); path.setAttribute('stroke-width', '3');
     svg.appendChild(path);
 
@@ -770,6 +876,7 @@ function buildWheel(svg) {
     g.setAttribute('transform', `rotate(${mid} ${CX} ${CY})`);
     g.setAttribute('text-anchor', 'middle');
     g.setAttribute('fill', p.fg);
+    g.setAttribute('data-code', p.code);
     g.style.fontFamily = 'Manrope, system-ui, sans-serif';
 
     const em = document.createElementNS(SVGNS, 'text');
@@ -1830,6 +1937,49 @@ document.querySelectorAll('#orderForm input[type="text"], #orderForm input[type=
    СТАРТ
    ================================================================ */
 if (!SERVER && QS.get('reset') === '1') { store.del(STATE_KEY); store.del('vad_best'); }   // скидання — лише в режимі перегляду
+
+/* ================================================================
+   СВЯТКОВИЙ (НОВОРІЧНИЙ) РЕЖИМ: клас .ny на <html>, легкий сніг, перемикач.
+   Прапорець за замовчуванням — window.NY_DEFAULT у <head>. Для перегляду: ?theme=ny або ?theme=classic.
+   ================================================================ */
+const NY_KEY = 'vad_theme';
+const NY_ON_BY_DEFAULT = window.NY_DEFAULT !== false;
+const isNy = () => document.documentElement.classList.contains('ny');
+
+function buildSnow() {
+  const box = $('snow');
+  box.innerHTML = '';
+  if (window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;   // користувач вимкнув анімації
+  const low = (navigator.hardwareConcurrency || 8) <= 4 || (navigator.deviceMemory || 4) <= 2;      // слабкі телефони — менше сніжинок
+  const count = low ? 12 : 26;
+  for (let i = 0; i < count; i++) {
+    const flake = document.createElement('i');
+    flake.style.cssText = `--x:${(Math.random() * 100).toFixed(1)}vw;--s:${(2 + Math.random() * 4).toFixed(1)}px;` +
+      `--d:${(10 + Math.random() * 10).toFixed(1)}s;--dl:-${(Math.random() * 20).toFixed(1)}s;` +
+      `--o:${(0.35 + Math.random() * 0.5).toFixed(2)};--sw:${Math.round((Math.random() * 2 - 1) * 60)}px`;
+    box.appendChild(flake);
+  }
+}
+
+function setNy(on, persist) {
+  document.documentElement.classList.toggle('ny', on);
+  if (persist) store.set(NY_KEY, on ? 'ny' : 'classic');
+  if (on) buildSnow(); else $('snow').innerHTML = '';                 // у звичайному вигляді сніжинок у DOM немає взагалі
+  $('nyToggle').textContent = on ? '❄ Вимкнути святковий вигляд' : '❄ Увімкнути святковий вигляд';
+  $('nyToggle').setAttribute('aria-pressed', String(on));
+  try { if (tg) { tg.setHeaderColor(on ? '#07120d' : '#0a0a0c'); tg.setBackgroundColor(on ? '#07120d' : '#0a0a0c'); } } catch (e) {}
+}
+
+function initTheme() {
+  const param = QS.get('theme');
+  const saved = store.get(NY_KEY);
+  const on = (param === 'ny' || param === 'classic') ? param === 'ny' : (NY_ON_BY_DEFAULT ? saved !== 'classic' : false);
+  setNy(on, false);
+  $('nyToggle').hidden = !NY_ON_BY_DEFAULT && param !== 'ny';        // якщо святковий режим вимкнено для всіх — перемикач прихований
+}
+$('nyToggle').addEventListener('click', () => { setNy(!isNy(), true); tap('light'); });
+document.addEventListener('visibilitychange', () => $('snow').classList.toggle('paused', document.hidden));   // у фоні сніг на паузі
+initTheme();
 
 buildWheel($('wheel'));       // велике колесо (на весь екран)
 buildWheel($('wheelMini'));   // мініатюра у картці
