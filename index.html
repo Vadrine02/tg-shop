@@ -365,6 +365,34 @@ button:focus-visible, input:focus-visible { outline: 2px solid var(--gold); outl
 .prod-price .price-old { font-size: 18px; }
 .prod-price .disc-badge { font-size: 13px; padding: 4px 10px; border-radius: 9px; }
 
+/* ---------- Промокод у кошику / оформленні ---------- */
+.promo-box { margin: 14px 0 2px; }
+.promo-box[hidden] { display: none; }
+.promo-row { display: flex; gap: 8px; }
+.promo-input {
+  flex: 1; min-width: 0; padding: 12px 14px; border-radius: 13px; background: var(--surface-2); color: var(--text);
+  border: 1.5px solid transparent; font: inherit; font-size: 16px; text-transform: uppercase; letter-spacing: .06em; transition: border-color .2s ease;
+}
+.promo-input::placeholder { text-transform: none; letter-spacing: 0; color: rgba(142, 138, 149, .6); }
+.promo-input:focus { outline: none; border-color: var(--gold); }
+.promo-apply {
+  flex: none; padding: 0 16px; border-radius: 13px; border: 1px solid rgba(201, 164, 92, .45); color: var(--gold-2);
+  font-weight: 700; font-size: 14px; transition: background .2s ease, transform .15s ease, opacity .2s ease;
+}
+.promo-apply:active { background: rgba(201, 164, 92, .14); transform: scale(.97); }
+.promo-apply:disabled { opacity: .5; }
+.promo-applied {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 10px 12px; border-radius: 13px;
+  background: rgba(143, 211, 176, .1); border: 1px solid rgba(143, 211, 176, .35); color: var(--ok); font-size: 14px;
+}
+.promo-applied[hidden], .promo-row[hidden], .promo-msg[hidden] { display: none; }
+.promo-applied b { letter-spacing: .06em; }
+.promo-applied em { font-style: normal; opacity: .85; margin-left: 4px; }
+.promo-remove { flex: none; width: 30px; height: 30px; border-radius: 9px; color: var(--muted); font-size: 15px; line-height: 1; }
+.promo-remove:active { background: rgba(255, 255, 255, .08); }
+.promo-msg { font-size: 12.5px; line-height: 1.45; margin-top: 7px; color: var(--err); }
+.promo-msg.info { color: var(--gold-2); }
+
 /* =====================================================================
    NEW YEAR THEME — святковий режим. Усі правила нижче діють лише під html.ny,
    тому без цього класу вигляд лишається повністю звичайним. (Виняток: #snow та .ny-toggle.)
@@ -572,6 +600,7 @@ html:has(#screenGame.active) #snow { display: none; }      /* у грі сніг
   <div class="sheet-head"><h3 id="cartTitle">Кошик</h3><button class="icon-btn" data-close aria-label="Закрити">✕</button></div>
   <div class="sheet-scroll">
     <div id="cartList"></div>
+    <div class="promo-box" data-promo-box></div>
     <div class="summary" id="cartSummary"></div>
   </div>
   <button id="checkoutBtn" class="btn-gold">Оформити</button>
@@ -623,6 +652,7 @@ html:has(#screenGame.active) #snow { display: none; }      /* у грі сніг
       <p><b>Заощаджуйте на доставці:</b> при повній оплаті на IBAN ви не переплачуєте комісію Нової Пошти за грошовий переказ (20&nbsp;₴&nbsp;+&nbsp;2% від суми).</p>
     </div>
 
+    <div class="promo-box" data-promo-box></div>
     <div class="summary" id="coSummary"></div>
   </form>
   <button id="sendBtn" class="btn-gold">Підтвердити замовлення</button>
@@ -1268,11 +1298,17 @@ function totals() {
   units.sort((a, b) => b - a);
   const count = units.length;
   const subtotal = units.reduce((s, v) => s + v, 0);
-  const prize = activePrize();
+  // ОДИН бонус на замовлення: промокод адміна (coupon) повністю замінює бонус Колеса (той лишається до наступного разу)
+  const prize = coupon ? null : activePrize();
   const code = prize ? prize.code : null;
 
-  let discount = 0, hint = '';
-  if (code === 'VAD10') {
+  let discount = 0, hint = '', label = '';
+  if (coupon) {
+    label = coupon.code;
+    discount = coupon.kind === 'percent'
+      ? Math.floor((subtotal * coupon.value + 50) / 100)       // як на сервері: округлення від .5 вгору
+      : Math.min(coupon.value, subtotal);                       // фіксована сума, не більше суми товарів
+  } else if (code === 'VAD10') {
     discount = Math.floor((subtotal * 10 + 50) / 100);        // −10%, округлення від .5 вгору — рівно як на сервері
   } else if (code === 'VAD15') {
     discount = Math.floor((subtotal * 15 + 50) / 100);        // −15%
@@ -1290,16 +1326,126 @@ function totals() {
 
   const freeShip = code === 'FREESHIP600' && subtotal >= CONFIG.FREE_SHIP_FROM;
   // Вартість доставки в суму не входить: Нова Пошта бере її за своїм тарифом
-  return { count, subtotal, discount, freeShip, total: subtotal - discount, code, prize, hint };
+  return { count, subtotal, discount, freeShip, total: subtotal - discount, code, prize, hint, label: label || code };
 }
 
 function summaryHTML(t) {
   let h = `<div class="row"><span>Товари</span><span>${money(t.subtotal)}</span></div>`;
-  if (t.discount) h += `<div class="row accent"><span>Знижка (${t.code})</span><span>−${money(t.discount)}</span></div>`;
+  if (t.discount) h += `<div class="row accent"><span>Знижка (${esc(t.label)})</span><span>−${money(t.discount)}</span></div>`;
   if (t.freeShip) h += `<div class="row accent"><span>Доставка (${t.code})</span><span>Безкоштовно</span></div>`;
   h += `<div class="row total"><span>Разом</span><span>${money(t.total)}</span></div>`;
   if (t.hint) h += `<div class="note">${t.hint}</div>`;
   return h;
+}
+
+/* ================================================================
+   ПРОМОКОД АДМІНА
+   Колесо видає бонус автоматично, а промокод вводить клієнт. Діє лише ОДИН: застосований промокод
+   замінює бонус Колеса в цьому замовленні. Коди Колеса як промокоди не приймаються. Сервер
+   перевіряє код ще раз при оформленні й сам рахує суму — тут лише попередній показ знижки.
+   ---------------------------------------------------------------- */
+let coupon = null;                      // { code, kind: 'percent' | 'fixed', value }
+let couponBusy = false;
+let couponMsg = { text: '', kind: '' };
+const WHEEL_CODES = new Set([...PRIZES.map((p) => p.code), ...LEGACY_PRIZES.map((p) => p.code)]);
+const COUPON_ERR = {
+  empty: 'Введіть промокод.',
+  wheel: 'Коди з Колеса Фортуни не приймаються як промокоди: бонус з Колеса застосовується автоматично.',
+  not_found: 'Такого промокоду не існує або він уже не діє.',
+  exhausted: 'Цей промокод уже вичерпано.',
+  rate: 'Забагато спроб. Зачекайте хвилину й повторіть.'
+};
+const couponValueText = (c) => (c.kind === 'percent' ? `−${c.value}%` : `−${money(c.value)}`);
+
+function setCouponMsg(text, kind) { couponMsg = { text: text || '', kind: kind || '' }; syncPromoUI(); }
+
+function promoBoxHTML() {
+  return `
+    <div class="promo-row">
+      <input class="promo-input" type="text" autocapitalize="characters" autocomplete="off" autocorrect="off" spellcheck="false"
+             maxlength="32" enterkeyhint="done" placeholder="Промокод" aria-label="Промокод">
+      <button type="button" class="promo-apply">Застосувати</button>
+    </div>
+    <div class="promo-applied" hidden>
+      <span>🎟 <b class="promo-code"></b><em class="promo-val"></em></span>
+      <button type="button" class="promo-remove" aria-label="Прибрати промокод">✕</button>
+    </div>
+    <div class="promo-msg" hidden role="status"></div>`;
+}
+
+function syncPromoUI() {                // оновлює вигляд усіх блоків промокоду, не перебудовуючи поля вводу
+  const prize = activePrize();
+  let text = couponMsg.text, kind = couponMsg.kind;
+  if (!text && prize) {
+    kind = 'info';
+    text = coupon
+      ? `Бонус з Колеса («${prize.title}») у цьому замовленні не діє — він збережеться для наступного.`
+      : `У вас є бонус з Колеса («${prize.title}»). Якщо застосувати промокод, діятиме лише він.`;
+  }
+  document.querySelectorAll('[data-promo-box]').forEach((box) => {
+    box.querySelector('.promo-row').hidden = !!coupon;
+    box.querySelector('.promo-applied').hidden = !coupon;
+    if (coupon) {
+      box.querySelector('.promo-code').textContent = coupon.code;
+      box.querySelector('.promo-val').textContent = couponValueText(coupon);
+    }
+    const apply = box.querySelector('.promo-apply');
+    apply.disabled = couponBusy;
+    apply.textContent = couponBusy ? 'Перевірка…' : 'Застосувати';
+    const msg = box.querySelector('.promo-msg');
+    msg.hidden = !text;
+    msg.textContent = text;
+    msg.classList.toggle('info', kind === 'info');
+  });
+}
+
+async function applyCoupon(box) {
+  if (couponBusy) return;
+  const input = box.querySelector('.promo-input');
+  const code = input.value.replace(/\s+/g, '').toUpperCase();
+  if (!code) { setCouponMsg(COUPON_ERR.empty, 'err'); return; }
+  if (WHEEL_CODES.has(code)) { notify('error'); setCouponMsg(COUPON_ERR.wheel, 'err'); return; }
+  if (!serverMode) { setCouponMsg('Промокоди перевіряє сервер — відкрийте магазин кнопкою в боті.', 'err'); return; }
+  couponBusy = true; setCouponMsg('', '');
+  try {
+    const d = await api('/api/coupon?code=' + encodeURIComponent(code));
+    const value = Number(d && d.value);
+    if (d && d.ok && (d.kind === 'percent' || d.kind === 'fixed') && value > 0) {
+      coupon = { code: String(d.code || code), kind: d.kind, value };
+      input.value = '';
+      notify('success'); toast('Промокод застосовано');
+    } else {
+      notify('error'); setCouponMsg(COUPON_ERR[d && d.error] || 'Не вдалося перевірити промокод.', 'err');
+    }
+  } catch (e) {
+    setCouponMsg('Не вдалося перевірити промокод. Спробуйте ще раз.', 'err');
+  } finally {
+    couponBusy = false; syncPromoUI(); renderCartUI();
+  }
+}
+
+function removeCoupon() {
+  coupon = null; couponMsg = { text: '', kind: '' };
+  syncPromoUI(); renderCartUI();
+}
+
+function initPromoBoxes() {
+  document.querySelectorAll('[data-promo-box]').forEach((box) => { box.innerHTML = promoBoxHTML(); });
+  document.addEventListener('click', (e) => {
+    const box = e.target.closest('[data-promo-box]');
+    if (!box) return;
+    if (e.target.closest('.promo-apply')) applyCoupon(box);
+    else if (e.target.closest('.promo-remove')) removeCoupon();
+  });
+  document.addEventListener('keydown', (e) => {        // Enter у полі промокоду застосовує код, а не відправляє замовлення
+    if (e.key !== 'Enter' || !e.target.classList || !e.target.classList.contains('promo-input')) return;
+    e.preventDefault(); e.stopPropagation();
+    applyCoupon(e.target.closest('[data-promo-box]'));
+  }, true);
+  document.addEventListener('input', (e) => {           // нова спроба — прибираємо стару помилку
+    if (e.target.classList && e.target.classList.contains('promo-input') && couponMsg.text) setCouponMsg('', '');
+  });
+  syncPromoUI();
 }
 
 function renderCartUI(bump) {
@@ -1333,6 +1479,8 @@ function renderCartUI(bump) {
   }
   $('coSummary').innerHTML = summaryHTML(t);
   $('giftField').hidden = t.code !== 'WESTWOOD';
+  document.querySelectorAll('[data-promo-box]').forEach((box) => { box.hidden = t.count === 0; });
+  syncPromoUI();
 }
 
 /* ---------- Шторки ---------- */
@@ -1474,8 +1622,9 @@ function submitOrder() {
   // Компактний JSON (ліміт sendData — 4096 байт). Бот перераховує суму сам.
   const payload = {
     v: 2,
-    promo: t.code,
+    promo: t.code,                                   // бонус Колеса (null, якщо застосовано промокод адміна)
     promo_expires: t.code ? state.expires : null,   // unix ms
+    coupon: coupon ? coupon.code : null,             // промокод адміна: сервер перевіряє його й сам рахує знижку
     items: Object.keys(cart).map((id) => ({ id, q: cart[id] })),
     total: t.total,                                  // довідково, бот перерахує
     payment,                                         // 'cod' | 'iban'
@@ -1492,8 +1641,9 @@ function submitOrder() {
 
   notify('success');
   if (inTelegram) {
-    // Промокод одноразовий: погашаємо локально ще до відправки (сервер теж його видалить)
-    state.prize = null; state.expires = 0; saveState();
+    // Бонус Колеса одноразовий: погашаємо локально ще до відправки (сервер теж його видалить).
+    // Якщо діяв промокод адміна, бонус Колеса не використано — він лишається.
+    if (t.code) { state.prize = null; state.expires = 0; saveState(); }
     tg.sendData(json); // Telegram закриє Mini App і передасть дані боту
   } else {
     console.log('Order JSON:', json);
@@ -1916,6 +2066,7 @@ document.addEventListener('visibilitychange', () => {
 setInterval(() => {
   if (document.visibilityState === 'visible' && SERVER && Date.now() - catalogLoadedAt > 55000) refreshCatalog();
 }, 15000);
+initPromoBoxes();
 $('checkoutBtn').addEventListener('click', () => { renderCartUI(); openSheet('checkoutSheet'); });
 $('sendBtn').addEventListener('click', submitOrder);
 $('orderForm').addEventListener('submit', (e) => { e.preventDefault(); submitOrder(); });

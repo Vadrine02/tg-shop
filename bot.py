@@ -11,7 +11,8 @@ vadrine — серверна частина Telegram Mini App (aiogram 3 + SQLit
   • через 30 хвилин нагадує про покинутий кошик;
   • зберігає все (користувачі, спроби колеса, замовлення, каталог) у локальному файлі SQLite — vadrine.db;
   • відстежує посилки Нової Пошти за ТТН: /setttn (адмін) + кнопка «Відстежити посилку» в Mini App;
-  • каталог товарів лежить у базі й змінюється командами /products, /toggleproduct, /setprice, /setdiscount (без перезапуску);
+  • каталог товарів лежить у базі й змінюється командами /products, /toggleproduct, /setprice, /setdiscount, /saleall (без перезапуску);
+  • промокоди адміна (/addpromo, /promos, /delpromo) діють окремо від бонусів Колеса: один бонус на замовлення;
   • показує історію замовлень: /myorders у чаті та вкладка «Мої замовлення» в Mini App;
   • приймає замовлення з Mini App (F.web_app_data), перераховує суму сам і
     шле красиве повідомлення адміну та подяку клієнту.
@@ -58,7 +59,8 @@ from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
 from aiogram.exceptions import TelegramAPIError, TelegramForbiddenError
 from aiogram.filters import Command, CommandObject, CommandStart
-from aiogram.types import FSInputFile, KeyboardButton, Message, ReplyKeyboardMarkup, WebAppInfo
+from aiogram.types import (BotCommand, BotCommandScopeChat, BotCommandScopeDefault, FSInputFile, KeyboardButton,
+                           Message, ReplyKeyboardMarkup, WebAppInfo)
 
 # ======================================================================
 # НАЛАШТУВАННЯ — ВСТАВТЕ СВОЇ ДАНІ
@@ -304,6 +306,14 @@ CREATE TABLE IF NOT EXISTS products (
     available INTEGER NOT NULL DEFAULT 1,
     pos       INTEGER NOT NULL DEFAULT 0,
     old_price INTEGER
+);
+CREATE TABLE IF NOT EXISTS promo_codes (
+    code       TEXT    PRIMARY KEY,
+    kind       TEXT    NOT NULL,
+    value      INTEGER NOT NULL,
+    max_uses   INTEGER,
+    used       INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL
 )
 """
 
@@ -313,6 +323,56 @@ PROMO_COLS = ("user_id", "code", "issued_at", "expires_at", "reminded")
 CART_COLS = ("user_id", "item_count", "updated_at")
 ORDER_COLS = ("id", "user_id", "created_at", "total", "promo_code", "payload", "details", "ttn")
 PRODUCT_COLS = ("id", "name", "price", "desc", "img", "emoji", "available", "pos", "old_price")
+COUPON_COLS = ("code", "kind", "value", "max_uses", "used", "created_at")
+
+
+# ----------------------------------------------------------------------
+# Промокоди адміна (окремо від бонусів Колеса Фортуни)
+# ----------------------------------------------------------------------
+# Коди Колеса (поточні + архівні) НЕ можуть бути промокодами: ні створені адміном, ні введені клієнтом.
+# Список береться з PRIZES автоматично — додасте новий приз на колесо, і він одразу захищений.
+WHEEL_CODES = frozenset(PRIZES) | frozenset(LEGACY_PROMO_TITLES)
+COUPON_RE = re.compile(r"[A-Z0-9_-]{3,20}")
+COUPON_MAX_PERCENT = 90
+COUPON_MAX_FIXED = 100_000
+COUPON_MAX_USES = 1_000_000
+COUPON_UNITS = ("₴", "грн", "uah")
+
+
+def normalize_code(raw: object) -> str:
+    """'  summer 10 ' -> 'SUMMER10' (без пробілів, верхній регістр)."""
+    return re.sub(r"\s+", "", str(raw or "")).upper()[:32]
+
+
+def parse_discount_token(token: str) -> tuple[str, int] | None:
+    """'10%' або '10' -> ('percent', 10);  '150₴' / '150грн' / '150uah' -> ('fixed', 150).  None — якщо некоректно."""
+    m = re.fullmatch(r"(\d{1,6})(%|₴|грн|uah)?", (token or "").strip().lower())
+    if not m:
+        return None
+    value, unit = int(m.group(1)), m.group(2)
+    if unit in COUPON_UNITS:
+        return ("fixed", value) if 1 <= value <= COUPON_MAX_FIXED else None
+    return ("percent", value) if 1 <= value <= COUPON_MAX_PERCENT else None
+
+
+def coupon_label(coupon: dict) -> str:
+    return f"−{coupon['value']}%" if coupon["kind"] == "percent" else f"−{money(coupon['value'])}"
+
+
+COUPON_MESSAGES = {
+    "empty": "Введіть промокод.",
+    "wheel": "Коди з Колеса Фортуни не приймаються як промокоди: бонус з Колеса застосовується автоматично.",
+    "not_found": "Такого промокоду не існує або він уже не діє.",
+    "exhausted": "Цей промокод уже вичерпано.",
+}
+
+
+class CouponUnavailable(Exception):
+    """Промокод зник або вичерпався в момент оформлення замовлення (замовлення не створюється)."""
+
+    def __init__(self, status: str) -> None:
+        super().__init__(status)
+        self.status = status
 
 
 def _sel(cols: tuple) -> str:
@@ -593,14 +653,25 @@ class Database:
             return self._all(f"SELECT {_sel(CART_COLS)} FROM carts", (), CART_COLS)
 
     def consume_order(self, user_id: int, payload: str, total: int, promo_code: str | None,
-                      details: str = "") -> tuple[int, int]:
+                      details: str = "", coupon: str | None = None) -> tuple[int, int]:
+        """Зберігає замовлення. Якщо застосовано промокод адміна (coupon) — його використання списується тут же,
+        в одній транзакції (перевірка ліміту + +1), а бонус Колеса НЕ видаляється (він не діяв у цьому замовленні).
+        Без coupon — як раніше: бонус Колеса погашається. CouponUnavailable → транзакція відкочується, замовлення немає."""
         now = int(time.time())
         with self.tx():
+            if coupon:
+                row = self._one("SELECT used, max_uses FROM promo_codes WHERE code=?", (coupon,), ("used", "max_uses"))
+                if not row:
+                    raise CouponUnavailable("not_found")
+                if row["max_uses"] is not None and row["used"] >= row["max_uses"]:
+                    raise CouponUnavailable("exhausted")
+                self.execute("UPDATE promo_codes SET used = used + 1 WHERE code=?", (coupon,))
             self.execute(
                 "INSERT INTO orders(user_id, created_at, total, promo_code, payload, details) VALUES (?,?,?,?,?,?)",
                 (user_id, now, total, promo_code, payload, details or None))
             order_id = self.execute("SELECT last_insert_rowid()").fetchone()[0]
-            self.execute("DELETE FROM promos WHERE user_id=?", (user_id,))
+            if not coupon:
+                self.execute("DELETE FROM promos WHERE user_id=?", (user_id,))
             self.execute("DELETE FROM carts WHERE user_id=?", (user_id,))
             return int(order_id), now
 
@@ -670,6 +741,71 @@ class Database:
             price = int(row["old_price"]) if restore and int(row["old_price"]) > int(row["price"]) else int(row["price"])
             self.execute("UPDATE products SET price=?, old_price=NULL WHERE id=?", (price, product_id))
         return "ok", self.get_product(product_id)
+
+    # --- масові зміни цін ------------------------------------------------
+    _BASE_PRICE = "CASE WHEN old_price IS NOT NULL AND old_price > price THEN old_price ELSE price END"
+
+    def sale_all(self, percent: int) -> tuple[int, int]:
+        """Знижка percent% на ВСІ товари одним запитом. Рахується від ПОЧАТКОВОЇ ціни (old_price, а якщо її нема — price),
+        тому повторний запуск не «накопичує» знижку: /saleall 20, потім /saleall 30 дає −30% від початкової ціни.
+        Округлення: цілі гривні, від .5 вгору (стабільно, без банківського округлення).
+        Товари, у яких знижка не змінює ціну (дуже низька ціна), пропускаються. Повертає (оновлено, усього)."""
+        new = f"(({self._BASE_PRICE}) * (100 - ?) + 50) / 100"
+        cond = f"{new} < ({self._BASE_PRICE}) AND {new} >= 1"
+        with self.tx():
+            total = self.execute("SELECT COUNT(*) FROM products").fetchone()[0]
+            count_sql = f"SELECT COUNT(*) FROM products WHERE {cond}"
+            updated = self.execute(count_sql, (int(percent),) * count_sql.count("?")).fetchone()[0]
+            update_sql = f"UPDATE products SET price = {new}, old_price = ({self._BASE_PRICE}) WHERE {cond}"
+            self.execute(update_sql, (int(percent),) * update_sql.count("?"))
+        return int(updated), int(total)
+
+    def reset_prices(self) -> tuple[int, int]:
+        """Скасовує всі знижки: price = old_price, old_price = NULL. Повертає (скинуто, усього товарів)."""
+        with self.tx():
+            total = self.execute("SELECT COUNT(*) FROM products").fetchone()[0]
+            reset = self.execute("SELECT COUNT(*) FROM products WHERE old_price IS NOT NULL").fetchone()[0]
+            self.execute("UPDATE products SET price = CASE WHEN old_price > price THEN old_price ELSE price END, "
+                         "old_price = NULL WHERE old_price IS NOT NULL")
+        return int(reset), int(total)
+
+    # --- промокоди адміна -----------------------------------------------
+    def get_coupon(self, code: str) -> dict | None:
+        with self.lock:
+            return self._one(f"SELECT {_sel(COUPON_COLS)} FROM promo_codes WHERE code=?", (code,), COUPON_COLS)
+
+    def check_coupon(self, raw_code: object) -> tuple[str, dict | None]:
+        """Єдина перевірка промокоду (і для Mini App, і для замовлення). Статуси: ok | empty | wheel | not_found | exhausted."""
+        code = normalize_code(raw_code)
+        if not code:
+            return "empty", None
+        if code in WHEEL_CODES:
+            return "wheel", None
+        row = self.get_coupon(code)
+        if not row:
+            return "not_found", None
+        if row["max_uses"] is not None and row["used"] >= row["max_uses"]:
+            return "exhausted", row
+        return "ok", row
+
+    def list_coupons(self) -> list[dict]:
+        with self.lock:
+            return self._all(f"SELECT {_sel(COUPON_COLS)} FROM promo_codes ORDER BY created_at, code", (), COUPON_COLS)
+
+    def add_coupon(self, code: str, kind: str, value: int, max_uses: int | None) -> bool:
+        with self.tx():
+            if self.execute("SELECT 1 FROM promo_codes WHERE code=?", (code,)).fetchone():
+                return False
+            self.execute("INSERT INTO promo_codes(code, kind, value, max_uses, used, created_at) VALUES (?,?,?,?,0,?)",
+                         (code, kind, int(value), max_uses, int(time.time())))
+            return True
+
+    def delete_coupon(self, code: str) -> dict | None:
+        with self.tx():
+            row = self._one(f"SELECT {_sel(COUPON_COLS)} FROM promo_codes WHERE code=?", (code,), COUPON_COLS)
+            if row:
+                self.execute("DELETE FROM promo_codes WHERE code=?", (code,))
+            return row
 
     def get_order(self, order_id: int) -> dict | None:
         with self.lock:
@@ -801,11 +937,18 @@ class Scheduler:
 # ----------------------------------------------------------------------
 # Розрахунок замовлення (ті самі правила, що у фронтенді)
 # ----------------------------------------------------------------------
-def calculate(items: list[dict], promo: str | None) -> dict:
+def calculate(items: list[dict], promo: str | None, coupon: dict | None = None) -> dict:
+    """promo — бонус Колеса; coupon — промокод адміна. Діє лише ОДИН: якщо є coupon, бонус Колеса ігнорується."""
     units = sorted((it["price"] for it in items for _ in range(it["qty"])), reverse=True)
     subtotal = sum(units)
     discount = 0
-    if promo == "VAD10":
+    if coupon:
+        promo = None
+        if coupon["kind"] == "percent":
+            discount = (subtotal * int(coupon["value"]) + 50) // 100     # як у Колеса: округлення від .5 вгору
+        else:
+            discount = min(int(coupon["value"]), subtotal)               # фіксована сума, не більше суми замовлення
+    elif promo == "VAD10":
         discount = (subtotal * 10 + 50) // 100              # −10% від суми, округлення вгору від .5
     elif promo == "VAD15":
         discount = (subtotal * 15 + 50) // 100              # −15% від суми, округлення вгору від .5
@@ -832,7 +975,16 @@ class OutOfStockError(ValueError):
         self.names = names
 
 
-def parse_order(raw: str, promo: str | None, products: dict[str, dict]) -> dict:
+def extract_coupon(raw: str) -> str | None:
+    """Код промокоду адміна з JSON замовлення (поле coupon) — нормалізований, або None."""
+    try:
+        data = json.loads(raw)
+    except (TypeError, ValueError):
+        return None
+    return (normalize_code(data.get("coupon")) or None) if isinstance(data, dict) else None
+
+
+def parse_order(raw: str, promo: str | None, products: dict[str, dict], coupon: dict | None = None) -> dict:
     """Перевіряє JSON з Mini App. Ціни та промокод беруться ЗІ СВОГО боку (каталог і база),
     значення з JSON використовуються лише як довідкові."""
     try:
@@ -875,11 +1027,13 @@ def parse_order(raw: str, promo: str | None, products: dict[str, dict]) -> dict:
         raise ValueError("Порожній кошик")
 
     payment = data.get("payment") if data.get("payment") in PAYMENTS else "cod"
-    calc = calculate(items, promo)
+    calc = calculate(items, promo, coupon)
     client_promo = str(data.get("promo") or "").upper() or None
+    if coupon:
+        promo = None                                            # бонус Колеса у цьому замовленні не діє
     return {
         "customer": {"name": name, "phone": phone, "city": city, "branch": branch},
-        "items": items, "payment": payment, "promo": promo, "client_promo": client_promo,
+        "items": items, "payment": payment, "promo": promo, "coupon": coupon, "client_promo": client_promo,
         "client_total": data.get("total"), "gift_choice": clean_text(data.get("gift_choice"), 80),
         **calc,
     }
@@ -1072,7 +1226,10 @@ def admin_text(order: dict, order_no: str, message: Message) -> str:
         lines.append("📩 <b>Надішліть клієнту реквізити</b> для передплати.")
     else:
         lines.append("📩 <b>Надішліть клієнту реквізити</b> для повної оплати.")
-    if order["promo"]:
+    if order.get("coupon"):
+        lines += ["", f"🎟 Промокод адміна: <b>{esc(order['coupon']['code'])}</b> ({coupon_label(order['coupon'])}, "
+                      f"−{money(order['discount'])})"]
+    elif order["promo"]:
         lines += ["", f"🎟 Промокод клієнта: <b>{order['promo']}</b> ({esc(prize_title(order['promo']))})"]
     else:
         lines += ["", "🎟 Промокод: немає"]
@@ -1103,6 +1260,8 @@ def client_text(order: dict, order_no: str) -> str:
             f"\n💳 Для відправлення потрібна <b>передплата {money(pre)}</b>. Реквізити для неї надішле менеджер.\n"
             f"Решту суми — <b>{money(total - pre)}</b> — сплатите при отриманні у відділенні Нової Пошти.\n"
         )
+    if order.get("coupon"):
+        text += f"\n🎟 Промокод <b>{esc(order['coupon']['code'])}</b> застосовано: −{money(order['discount'])}\n"
     if order["promo"] == "WESTWOOD":
         text += "\n💎 Подарунковий кулон Vivienne Westwood вже чекає вас у посилці!\n"
     return text + "\nМенеджер зв'яжеться з вами найближчим часом. 💜"
@@ -1157,6 +1316,104 @@ async def cmd_invite(message: Message, bot: Bot) -> None:
     await message.answer(
         "🎁 <b>Запросіть друга</b> — коли він відкриє бота вперше, ви отримаєте +1 спробу колеса.\n\n"
         f"Ваше посилання:\n{link}")
+
+
+# ----------------------------------------------------------------------
+# /help — список команд. Єдине джерело правди: з цих таблиць будується і текст довідки, і меню команд Telegram.
+# Додаєте нову команду в бота — додайте рядок сюди (формат: ("/команда параметри", "короткий опис")).
+# ----------------------------------------------------------------------
+USER_HELP = [
+    ("Магазин", [
+        ("/start", "відкрити магазин і побачити, скільки спроб колеса лишилось"),
+        ("/myorders", "мої останні замовлення та статус посилки"),
+    ]),
+    ("Бонуси", [
+        ("/invite", "посилання для друга: +1 спроба колеса, коли він вперше відкриє бота"),
+    ]),
+    ("Довідка", [
+        ("/help", "цей список команд (також /commands)"),
+    ]),
+]
+
+ADMIN_HELP = [
+    ("📦 Замовлення", [
+        ("/setttn номер ТТН", "зберегти ТТН замовлення й сповістити клієнта"),
+    ]),
+    ("🛍 Каталог", [
+        ("/products", "список товарів з id, цінами та наявністю"),
+        ("/addproduct id | ціна | назва | опис | емодзі | фото", "додати товар"),
+        ("/toggleproduct id", "змінити наявність (є / немає)"),
+        ("/moveproduct id позиція", "перемістити товар (число, up, down, top, bottom)"),
+        ("/setimg id посилання", "змінити фото товару (кілька — через кому)"),
+        ("/delproduct id", "видалити товар"),
+    ]),
+    ("💰 Ціни та знижки", [
+        ("/setprice id ціна", "змінити ціну (діючу знижку скидає)"),
+        ("/setdiscount id нова_ціна [стара]", "знижка на товар: закреслена стара ціна й відсоток"),
+        ("/cleardiscount id [keep]", "прибрати знижку (keep — лишити поточну ціну)"),
+        ("/saleall відсоток", "знижка на ВЕСЬ каталог, від 1 до 90 (або off)"),
+        ("/resetprices", "скасувати всі знижки, повернути початкові ціни"),
+    ]),
+    ("🎟 Промокоди", [
+        ("/addpromo КОД ЗНИЖКА [ліміт]", "створити промокод: 10%, 150₴, за бажанням ліміт використань"),
+        ("/promos", "список промокодів і скільки разів їх використано"),
+        ("/delpromo КОД", "видалити промокод"),
+    ]),
+    ("🎡 Колесо та користувачі", [
+        ("/give id або @username [кількість]", "видати спроби колеса (мінус — забрати)"),
+        ("/giveall кількість", "акція: додати спроби всім користувачам"),
+        ("/spins id або @username", "стан користувача: спроби, промокод, реферали"),
+    ]),
+    ("🗄 Сервіс", [
+        ("/backup", "надіслати свіжу копію бази vadrine.db"),
+    ]),
+]
+
+
+def _help_usage(usage: str) -> str:
+    """Команди з параметрами — у <code> (копіюються тапом); без параметрів — звичайним текстом (клікабельні в Telegram)."""
+    return f"<code>{esc(usage)}</code>" if " " in usage else esc(usage)
+
+
+def render_help(title: str, groups: list, footer: str = "") -> str:
+    lines = [title]
+    for name, items in groups:
+        lines += ["", f"<b>{esc(name)}</b>"]
+        lines += [f"{_help_usage(usage)} — {esc(desc)}" for usage, desc in items]
+    if footer:
+        lines += ["", footer]
+    return "\n".join(lines)
+
+
+def help_texts(is_admin: bool) -> list[str]:
+    """Тексти довідки: користувачам — лише користувацькі команди; адміну — додатково блок адмінських."""
+    user = render_help("📖 <b>Команди бота vadrine</b>", USER_HELP,
+                       "🎡 Колесо Фортуни, гра, кошик і відстеження посилок — у магазині (кнопка внизу).")
+    if not is_admin:
+        return [user]
+    admin = render_help("🔧 <b>Команди адміністратора</b>", ADMIN_HELP,
+                        "ℹ️ Більшість команд, надісланих без параметрів, показують докладну інструкцію.")
+    combined = user + "\n\n" + admin
+    return [combined] if len(combined) <= 3900 else [user, admin]      # ліміт Telegram — 4096 символів
+
+
+@router.message(Command("help", "commands"))
+async def cmd_help(message: Message) -> None:
+    for text in help_texts(message.from_user.id == ADMIN_ID):
+        await message.answer(text)
+
+
+async def setup_command_menu(bot: Bot) -> None:
+    """Меню «/» у Telegram: усім — користувацькі команди, адміну (його чат) — ще й адмінські.
+    Помилка (напр. ADMIN_ID не задано) не зупиняє бота. Не потрібно? Просто приберіть виклик у main()."""
+    def to_menu(groups: list) -> list[BotCommand]:
+        return [BotCommand(command=usage.split()[0].lstrip("/"), description=desc[:250])
+                for _, items in groups for usage, desc in items]
+    try:
+        await bot.set_my_commands(to_menu(USER_HELP), scope=BotCommandScopeDefault())
+        await bot.set_my_commands(to_menu(USER_HELP) + to_menu(ADMIN_HELP), scope=BotCommandScopeChat(chat_id=ADMIN_ID))
+    except TelegramAPIError as exc:
+        log.warning("Не вдалося встановити меню команд: %s", exc)
 
 
 @router.message(Command("give"), F.from_user.id == ADMIN_ID)
@@ -1305,6 +1562,8 @@ async def cmd_products(message: Message, db: Database) -> None:
                   "<code>/setprice id ціна</code> — змінити ціну (знижка скидається)\n"
                   "<code>/setdiscount id нова_ціна [стара_ціна]</code> — зробити знижку\n"
                   "<code>/cleardiscount id [keep]</code> — прибрати знижку\n"
+                  "<code>/saleall відсоток</code> — знижка на ВЕСЬ каталог, <code>/resetprices</code> — скасувати\n"
+                  "🎟 Промокоди: /promos · /addpromo · /delpromo\n"
                   "<code>/setimg id посилання</code> — змінити фото\n"
                   "<code>/moveproduct id позиція</code> — перемістити в списку\n"
                   "<code>/delproduct id</code> — видалити товар")
@@ -1529,6 +1788,124 @@ async def cmd_cleardiscount(message: Message, command: CommandObject, db: Databa
         await message.answer(f"✅ Знижку прибрано: <b>{esc(product['name'])}</b> — {money(product['price'])}")
 
 
+SALEALL_USAGE = (
+    "🏷 <b>Масова знижка на весь каталог</b>\n\n"
+    "<code>/saleall 20</code> — мінус 20% на ВСІ товари (від 1 до 90)\n"
+    "<code>/saleall off</code> або <code>/resetprices</code> — скасувати й повернути початкові ціни\n\n"
+    "• Знижка рахується від <b>початкової</b> ціни (збереженої в old_price), тому повторний запуск не «накопичує» її: "
+    "після /saleall 20 команда /saleall 30 дасть −30% від початкової ціни, а не від уже зниженої.\n"
+    "• Закреслена стара ціна й відсоток з'являються в магазині автоматично.\n"
+    "• Індивідуальні знижки (/setdiscount) цією командою перераховуються так само, а /resetprices прибирає й їх.")
+
+
+async def reset_all_prices(message: Message, db: Database) -> None:
+    reset, total = await dbrun(db.reset_prices)
+    if not reset:
+        await message.answer("ℹ️ Знижок немає — усі ціни вже початкові.")
+        return
+    await message.answer(f"✅ Знижки скасовано: ціни повернено до початкових у <b>{reset}</b> з {total} товарів.")
+
+
+@router.message(Command("saleall"), F.from_user.id == ADMIN_ID)
+async def cmd_saleall(message: Message, command: CommandObject, db: Database) -> None:
+    """Масова знижка у відсотках:  /saleall <1-90>  |  /saleall off"""
+    arg = (command.args or "").strip().lower().rstrip("%").strip()
+    if arg in ("off", "reset"):
+        await reset_all_prices(message, db)
+        return
+    if not re.fullmatch(r"\d{1,3}", arg) or not 1 <= int(arg) <= 90:
+        await message.answer(SALEALL_USAGE)
+        return
+    percent = int(arg)
+    updated, total = await dbrun(db.sale_all, percent)
+    report = f"✅ Знижка <b>−{percent}%</b> застосована: оновлено <b>{updated}</b> з {total} товарів."
+    if updated < total:
+        report += f"\n⚠️ Пропущено {total - updated}: знижка не змінила б їх ціну (надто низька ціна)."
+    await message.answer(report + "\nЦіни рахуються від початкових. Скасувати: <code>/resetprices</code>")
+
+
+@router.message(Command("resetprices"), F.from_user.id == ADMIN_ID)
+async def cmd_resetprices(message: Message, db: Database) -> None:
+    await reset_all_prices(message, db)
+
+
+ADDPROMO_USAGE = (
+    "🎟 <b>Створити промокод</b>\n\n"
+    "<code>/addpromo КОД ЗНИЖКА [ліміт]</code>\n"
+    "• <code>/addpromo SPRING10 10%</code> — мінус 10% (число без знака теж відсоток: <code>10</code>)\n"
+    "• <code>/addpromo GIFT150 150₴</code> — фіксована сума (також <code>150грн</code>)\n"
+    "• <code>/addpromo VIP15 15% 50</code> — лише на 50 замовлень\n\n"
+    f"Код: 3–20 символів (латиниця, цифри, _ -). Відсоток 1–{COUPON_MAX_PERCENT}. "
+    "Коди Колеса Фортуни (VAD10, SECOND20 тощо) використовувати не можна. "
+    "На одне замовлення діє лише один бонус: промокод замінює бонус Колеса (той лишається до наступного разу).\n\n"
+    "Список: /promos · видалити: /delpromo КОД")
+
+
+@router.message(Command("addpromo"), F.from_user.id == ADMIN_ID)
+async def cmd_addpromo(message: Message, command: CommandObject, db: Database) -> None:
+    parts = (command.args or "").split()
+    if len(parts) >= 3 and parts[2].lower() in COUPON_UNITS:      # «150 грн» з пробілом
+        parts[1] += parts.pop(2)
+    if len(parts) not in (2, 3):
+        await message.answer(ADDPROMO_USAGE)
+        return
+    code = normalize_code(parts[0])
+    discount = parse_discount_token(parts[1])
+    max_uses = None
+    if len(parts) == 3:
+        if not re.fullmatch(r"\d{1,7}", parts[2]) or not 1 <= int(parts[2]) <= COUPON_MAX_USES:
+            await message.answer("Ліміт використань — ціле число від 1.\n\n" + ADDPROMO_USAGE)
+            return
+        max_uses = int(parts[2])
+    if not COUPON_RE.fullmatch(code):
+        await message.answer("Код має містити 3–20 символів: латиниця, цифри, _ або -.\n\n" + ADDPROMO_USAGE)
+        return
+    if code in WHEEL_CODES:
+        await message.answer(f"Код <b>{esc(code)}</b> зарезервований за Колесом Фортуни. Оберіть інший.")
+        return
+    if not discount:
+        await message.answer(f"Некоректна знижка. Відсоток — від 1 до {COUPON_MAX_PERCENT}, "
+                             f"сума — від 1 до {COUPON_MAX_FIXED} (з ₴ або грн).\n\n" + ADDPROMO_USAGE)
+        return
+    kind, value = discount
+    if not await dbrun(db.add_coupon, code, kind, value, max_uses):
+        await message.answer(f"Промокод <b>{esc(code)}</b> уже існує. Спершу видаліть його: <code>/delpromo {esc(code)}</code>")
+        return
+    limit = f"ліміт: {max_uses} використань" if max_uses else "без ліміту використань"
+    await message.answer(f"✅ Промокод створено: <code>{esc(code)}</code> — {coupon_label({'kind': kind, 'value': value})}, {limit}.")
+
+
+def coupon_line(c: dict) -> str:
+    uses = f"{c['used']}/{c['max_uses']}" if c["max_uses"] else f"{c['used']} (без ліміту)"
+    full = " ⛔ вичерпано" if c["max_uses"] and c["used"] >= c["max_uses"] else ""
+    return f"<code>{esc(c['code'])}</code> — {coupon_label(c)} — використано {uses}{full}"
+
+
+@router.message(Command("promos"), F.from_user.id == ADMIN_ID)
+async def cmd_promos(message: Message, db: Database) -> None:
+    items = await dbrun(db.list_coupons)
+    if not items:
+        await message.answer("Промокодів немає. Створіть: <code>/addpromo КОД 10%</code>")
+        return
+    text = "🎟 <b>Промокоди</b>\n" + "\n".join(coupon_line(c) for c in items)
+    await message.answer(text + "\n\n<code>/addpromo</code> — створити · <code>/delpromo КОД</code> — видалити\n"
+                                "Бонуси Колеса тут не показуються: вони видаються користувачам автоматично.")
+
+
+@router.message(Command("delpromo"), F.from_user.id == ADMIN_ID)
+async def cmd_delpromo(message: Message, command: CommandObject, db: Database) -> None:
+    code = normalize_code(command.args)
+    if not code or " " in (command.args or "").strip():
+        await message.answer("Використання: <code>/delpromo КОД</code>. Список: /promos")
+        return
+    row = await dbrun(db.delete_coupon, code)
+    if not row:
+        await message.answer("Такого промокоду немає. Список: /promos")
+        return
+    await message.answer(f"🗑 Промокод <code>{esc(code)}</code> видалено (його використано {row['used']} р.). "
+                         "Вже оформлені замовлення не змінюються.")
+
+
 @router.message(Command("giveall"), F.from_user.id == ADMIN_ID)
 async def cmd_giveall(message: Message, command: CommandObject, db: Database) -> None:
     """Акція: додати спроби ВСІМ користувачам:  /giveall <кількість>"""
@@ -1586,13 +1963,26 @@ async def on_web_app_data(message: Message, bot: Bot, db: Database, scheduler: S
     user = message.from_user
     await dbrun(db.upsert_user, user.id, user.first_name or "", user.username)
 
-    # Промокод беремо з БАЗИ, а не з JSON — клієнт не може підробити знижку
+    # Бонус Колеса беремо з БАЗИ, а не з JSON — клієнт не може підробити знижку
     promo_row = await dbrun(db.get_active_promo, user.id)
     promo = promo_row["code"] if promo_row else None
 
+    # Промокод адміна (поле coupon) ПЕРЕВІРЯЄМО ТУТ, на сервері: існування, код не з Колеса, ліміт використань.
+    # Недійсний — замовлення не оформлюється (клієнт не отримає ціну, відмінну від тієї, що бачив).
+    coupon = None
+    coupon_code = extract_coupon(message.web_app_data.data)
+    if coupon_code:
+        status, coupon = await dbrun(db.check_coupon, coupon_code)
+        if status != "ok":
+            log.info("Замовлення від %s заблоковано: промокод %s — %s", user.id, coupon_code, status)
+            await message.answer(f"😕 Промокод <b>{esc(coupon_code)}</b>: {COUPON_MESSAGES[status]}\n"
+                                 "Відкрийте магазин, приберіть або змініть промокод і оформіть замовлення ще раз.",
+                                 reply_markup=webapp_keyboard(user.id))
+            return
+
     products = await dbrun(db.get_products_map)          # актуальні ціни й наявність із бази
     try:
-        order = parse_order(message.web_app_data.data, promo, products)
+        order = parse_order(message.web_app_data.data, promo, products, coupon)   # з coupon бонус Колеса не діє
     except OutOfStockError as exc:
         # Замовлення НЕ оформлюється, промокод і спроби лишаються недоторканими
         names = ", ".join(esc(n) for n in exc.names)
@@ -1613,11 +2003,22 @@ async def on_web_app_data(message: Message, bot: Bot, db: Database, scheduler: S
         "payment": order["payment"], "subtotal": order["subtotal"], "discount": order["discount"],
         "total": order["total"], "free_ship": order["free_ship"],
     }, ensure_ascii=False)
-    order_id, created_at = await dbrun(db.consume_order, user.id, message.web_app_data.data,
-                                       order["total"], promo, details)
-    scheduler.cancel_all(user.id)  # таймери згорання і нагадування більше не потрібні
+    used_code = coupon["code"] if coupon else promo
+    try:
+        order_id, created_at = await dbrun(db.consume_order, user.id, message.web_app_data.data,
+                                           order["total"], used_code, details, coupon["code"] if coupon else None)
+    except CouponUnavailable as exc:                    # встигли вичерпати/видалити між перевіркою і записом
+        await message.answer(f"😕 Промокод <b>{esc(coupon['code'])}</b>: {COUPON_MESSAGES[exc.status]}\n"
+                             "Відкрийте магазин, приберіть промокод і оформіть замовлення ще раз.",
+                             reply_markup=webapp_keyboard(user.id))
+        return
+    if coupon:
+        scheduler.cancel_reminder(user.id)              # бонус Колеса (якщо був) лишається чинним — його таймер не чіпаємо
+    else:
+        scheduler.cancel_all(user.id)                   # таймери згорання і нагадування більше не потрібні
     order_no = order_number(order_id, created_at)
-    log.info("Замовлення %s від %s на %s ₴, промокод %s видалено", order_no, user.id, order["total"], promo)
+    log.info("Замовлення %s від %s на %s ₴, %s", order_no, user.id, order["total"],
+             f"промокод адміна {coupon['code']}" if coupon else f"бонус Колеса {promo} видалено")
 
     try:
         await bot.send_message(ADMIN_ID, admin_text(order, order_no, message))
@@ -1753,6 +2154,37 @@ async def api_products(request: web.Request) -> web.Response:
     return web.json_response({"ok": True, "products": products}, headers={"Cache-Control": "no-store"})
 
 
+COUPON_HITS: dict[int, list[float]] = {}
+COUPON_RATE = (12, 60)       # не більше 12 перевірок промокоду за 60 с на користувача (захист від підбору кодів)
+
+
+def coupon_rate_ok(uid: int) -> bool:
+    now = time.time()
+    hits = [t for t in COUPON_HITS.get(uid, []) if now - t < COUPON_RATE[1]]
+    if len(hits) >= COUPON_RATE[0]:
+        COUPON_HITS[uid] = hits
+        return False
+    hits.append(now)
+    COUPON_HITS[uid] = hits
+    if len(COUPON_HITS) > 5000:                           # дрібне прибирання, щоб словник не ріс безкінечно
+        for key in [k for k, v in COUPON_HITS.items() if not v or now - v[-1] > COUPON_RATE[1]]:
+            COUPON_HITS.pop(key, None)
+    return True
+
+
+async def api_coupon(request: web.Request) -> web.Response:
+    """Перевірка промокоду для Mini App (показати знижку до оформлення). Остаточна перевірка — при замовленні."""
+    db: Database = request.app["db"]
+    uid = auth_user(request.query.get("uid"), request.query.get("sig"))
+    if not coupon_rate_ok(uid):
+        return web.json_response({"ok": False, "error": "rate"}, headers={"Cache-Control": "no-store"})
+    status, row = await dbrun(db.check_coupon, request.query.get("code", ""))
+    if status != "ok":
+        return web.json_response({"ok": False, "error": status}, headers={"Cache-Control": "no-store"})
+    return web.json_response({"ok": True, "code": row["code"], "kind": row["kind"], "value": row["value"]},
+                             headers={"Cache-Control": "no-store"})
+
+
 async def api_cart(request: web.Request) -> web.Response:
     """Mini App повідомляє, скільки товарів у кошику — від цього залежить нагадування."""
     db: Database = request.app["db"]
@@ -1782,6 +2214,7 @@ async def start_http_server(db: Database, scheduler: Scheduler) -> web.AppRunner
     app.router.add_get("/api/orders", api_orders)
     app.router.add_get("/api/track", api_track)
     app.router.add_get("/api/products", api_products)
+    app.router.add_get("/api/coupon", api_coupon)
     app.router.add_post("/api/spin", api_spin)
     app.router.add_post("/api/cart", api_cart)
     runner = web.AppRunner(app)
@@ -1815,6 +2248,7 @@ async def main() -> None:
     dp.include_router(router)
 
     await scheduler.restore()
+    await setup_command_menu(bot)
     runner = await start_http_server(db, scheduler)
     try:
         # pending-оновлення НЕ скидаємо: замовлення, надіслані поки бот спав, не втратяться
