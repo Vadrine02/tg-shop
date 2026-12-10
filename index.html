@@ -353,6 +353,18 @@ button:focus-visible, input:focus-visible { outline: 2px solid var(--gold); outl
 
 @media (prefers-reduced-motion: reduce) { * { transition-duration: .01s !important; animation-duration: .01s !important; } }
 
+/* ---------- Знижки: нова ціна + закреслена стара + бейдж відсотка ---------- */
+.card-price { display: flex; flex-wrap: wrap; align-items: baseline; column-gap: 8px; row-gap: 0; }
+.price-old { color: var(--muted); font-family: var(--font-body); font-weight: 500; font-size: 13px; text-decoration: line-through; text-decoration-color: rgba(255, 122, 138, .75); text-decoration-thickness: 1.5px; white-space: nowrap; }
+.disc-badge {
+  display: inline-block; padding: 3px 8px; border-radius: 8px; font-family: var(--font-body); font-size: 12px; font-weight: 800; line-height: 1.2;
+  font-variant-numeric: tabular-nums; letter-spacing: .01em; color: #fff; background: linear-gradient(135deg, #d03a47, #a3202f); white-space: nowrap;
+}
+.card-img > .disc-badge { position: absolute; z-index: 2; top: 8px; left: 8px; box-shadow: 0 3px 10px rgba(0, 0, 0, .45); pointer-events: none; }
+.prod-price { display: flex; flex-wrap: wrap; align-items: center; column-gap: 12px; row-gap: 6px; }
+.prod-price .price-old { font-size: 18px; }
+.prod-price .disc-badge { font-size: 13px; padding: 4px 10px; border-radius: 9px; }
+
 /* =====================================================================
    NEW YEAR THEME — святковий режим. Усі правила нижче діють лише під html.ny,
    тому без цього класу вигляд лишається повністю звичайним. (Виняток: #snow та .ny-toggle.)
@@ -395,7 +407,7 @@ html.ny {
 .ny .card.skeleton .card-img { background: linear-gradient(100deg, var(--surface-2) 30%, #1f3328 50%, var(--surface-2) 70%); background-size: 200% 100%; }
 .ny .prod-slide { background: linear-gradient(160deg, var(--surface-2), #0b1812); }
 .ny .prod-price::after {
-  content: "\1F381  ідея для подарунка"; margin-left: 12px; padding: 4px 11px; font-family: var(--font-body); font-size: 12px; font-weight: 700;
+  content: "\1F381  ідея для подарунка"; margin-left: 0; padding: 4px 11px; font-family: var(--font-body); font-size: 12px; font-weight: 700;
   letter-spacing: .02em; color: var(--gold-2); border: 1px solid rgba(214, 178, 94, .38); border-radius: 999px; vertical-align: middle;
 }
 
@@ -1084,11 +1096,23 @@ const CATALOG_KEY = 'vad_catalog_v1';     // кеш лише для швидко
 let catalogSig = '', catalogLoadedAt = 0, catalogBusy = false;
 
 function normalizeProducts(list) {
-  return (Array.isArray(list) ? list : []).map((p) => ({
-    id: String(p.id), name: String(p.name || ''), desc: String(p.desc || ''), price: Number(p.price) || 0,
-    img: String(p.img || ''), emoji: String(p.emoji || '🛍'), available: p.available !== false && p.available !== 0
-  })).filter((p) => p.id && p.name);
+  return (Array.isArray(list) ? list : []).map((p) => {
+    const price = Number(p.price) || 0, old = Number(p.old_price) || 0;
+    return {
+      id: String(p.id), name: String(p.name || ''), desc: String(p.desc || ''), price,
+      oldPrice: old > price ? old : 0,                                  // 0 = знижки немає (стара ціна має бути вищою за нову)
+      img: String(p.img || ''), emoji: String(p.emoji || '🛍'), available: p.available !== false && p.available !== 0
+    };
+  }).filter((p) => p.id && p.name);
 }
+
+/* Знижка: відсоток і розмітка ціни. Для кошика й замовлення скрізь лишається p.price — oldPrice лише для показу. */
+const discountPct = (p) => (p.oldPrice > p.price ? Math.round((p.oldPrice - p.price) * 100 / p.oldPrice) : 0);
+function priceHTML(p) {
+  const now = `<span class="price-now">${money(p.price)}</span>`;
+  return p.oldPrice > p.price ? now + `<del class="price-old" aria-label="Стара ціна ${money(p.oldPrice)}">${money(p.oldPrice)}</del>` : now;
+}
+const badgeHTML = (p) => (discountPct(p) > 0 ? `<span class="disc-badge" aria-label="Знижка ${discountPct(p)} відсотків">−${discountPct(p)}%</span>` : '');
 
 function renderCatalog() {
   const grid = $('grid');
@@ -1102,11 +1126,11 @@ function renderCatalog() {
     card.className = 'card' + (p.available ? '' : ' soldout');
     card.dataset.id = p.id;                          // клік по картці відкриває детальну картку товару
     card.innerHTML = `
-      <div class="card-img"><span>${esc(p.emoji)}</span>${p.available ? '' : '<span class="soldout-badge">Немає в наявності</span>'}</div>
+      <div class="card-img"><span>${esc(p.emoji)}</span>${p.available ? badgeHTML(p) : '<span class="soldout-badge">Немає в наявності</span>'}</div>
       <div class="card-body">
         <div class="card-name">${esc(p.name)}</div>
         <div class="card-desc">${esc(p.desc)}</div>
-        <div class="card-price">${money(p.price)}</div>
+        <div class="card-price">${priceHTML(p)}</div>
         ${p.available
           ? `<button class="btn-add" data-id="${esc(p.id)}">В кошик</button>
              <button class="btn-hint" data-hint="${esc(p.id)}">Натякнути другу 🎁</button>`
@@ -1520,7 +1544,7 @@ function syncDots() {                              // активна крапк�
 
 function fillProduct(p) {                          // текстові дані й стан кнопки (без перебудови галереї)
   $('prodName').textContent = p.name;
-  $('prodPrice').textContent = money(p.price);
+  $('prodPrice').innerHTML = priceHTML(p) + (p.available ? badgeHTML(p) : '');   // money() видає лише цифри та «₴» — безпечно для innerHTML
   $('prodDesc').textContent = p.desc || '';
   $('prodDesc').hidden = !p.desc;
   const btn = $('prodAdd');
