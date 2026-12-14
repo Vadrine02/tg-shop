@@ -41,16 +41,17 @@ import io
 import json
 import logging
 import os
-import random
 import re
+import secrets
 import sqlite3
 import tempfile
 import threading
 import time
+import weakref
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
-from urllib.parse import urlencode, urlparse
+from urllib.parse import parse_qsl, urlencode, urlparse
 from zoneinfo import ZoneInfo
 
 import aiohttp                # встановлюється разом з aiogram
@@ -94,6 +95,15 @@ PUBLIC_URL = (os.getenv("PUBLIC_URL") or os.getenv("RENDER_EXTERNAL_URL") or "")
 #    Щоб дані жили: підключіть Render Disk (платний) і вкажіть DB_PATH=/var/data/vadrine.db.
 #    Страховка: адмін-команда /backup надсилає вам у чат свіжу копію бази.
 DB_PATH = os.getenv("DB_PATH", "vadrine.db")
+
+# Секрет для підписів посилань Mini App. Не задано — використовується BOT_TOKEN. Змінивши SIG_SECRET, ви миттєво
+# «відкликаєте» всі раніше видані посилання (клієнти отримають нове після /start). Підписи не зберігаються в БД.
+SIG_SECRET = os.getenv("SIG_SECRET", "").strip()
+# Telegram initData: якщо Mini App його передає (X-Tg-Init-Data), сервер перевіряє підпис і прив'язує запит до користувача.
+# REQUIRE_INIT_DATA=1 — вимагати його завжди (вмикайте, лише переконавшись, що ваші клієнти передають initData:
+# для Mini App з кнопки клавіатури він буває порожнім).
+REQUIRE_INIT_DATA = os.getenv("REQUIRE_INIT_DATA", "").strip().lower() in ("1", "true", "yes")
+INIT_DATA_MAX_AGE = int(os.getenv("INIT_DATA_MAX_AGE", str(24 * 3600)))
 
 TURSO_URL = os.getenv("TURSO_DATABASE_URL") or os.getenv("TURSO_URL", "").strip()
 TURSO_TOKEN = os.getenv("TURSO_AUTH_TOKEN") or os.getenv("TURSO_TOKEN", "").strip()
@@ -172,7 +182,8 @@ PROMO_TTL = 24 * 60 * 60     # життя промокоду: 24 години
 REMINDER_DELAY = 30 * 60     # нагадування про кошик: 30 хвилин
 DEFAULT_SPINS = 1            # скільки спроб у НОВОГО користувача (хочете більше — поставте 3, 5…)
 MAX_REFERRALS = 10           # ліміт бонусних спроб за запрошення (захист від накруток)
-MAX_QTY = 20
+MAX_QTY = 20                 # максимум штук одного товару в замовленні
+MAX_ORDER_LINES = 30         # максимум різних позицій в одному замовленні
 
 PAYMENTS = {
     "cod":  "Післяплата (передплата 100 ₴, решта при отриманні)",
@@ -187,6 +198,9 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name
 log = logging.getLogger("vadrine")
 
 router = Router()
+# Усі повідомлення обробляються ЛИШЕ в приватному чаті з ботом: адмін-команди (/backup, /products, /spins …) не можуть
+# випадково «злити» базу чи дані клієнтів у груповий чат, куди бота можуть додати сторонні.
+router.message.filter(F.chat.type == "private")
 
 
 # ----------------------------------------------------------------------
@@ -237,12 +251,41 @@ def order_number(order_id: int, ts: int) -> str:
 
 
 def make_sig(user_id: int) -> str:
-    """Підпис користувача для посилання на Mini App (HMAC від токена бота)."""
-    return hmac.new(BOT_TOKEN.encode(), f"vadrine:{user_id}".encode(), hashlib.sha256).hexdigest()[:32]
+    """Підпис користувача для посилання на Mini App (HMAC від SIG_SECRET або, якщо його нема, від токена бота)."""
+    key = (SIG_SECRET or BOT_TOKEN).encode()
+    return hmac.new(key, f"vadrine:{user_id}".encode(), hashlib.sha256).hexdigest()[:32]
 
 
-def check_sig(user_id: int, sig: str) -> bool:
-    return hmac.compare_digest(make_sig(user_id), str(sig or ""))
+def check_sig(user_id: int, sig: object) -> bool:
+    try:
+        given = str(sig or "").encode("ascii")           # не-ASCII → не підпис (раніше compare_digest падав з TypeError → 500)
+    except UnicodeEncodeError:
+        return False
+    return hmac.compare_digest(make_sig(user_id).encode(), given)
+
+
+def verify_init_data(raw: str, max_age: int | None = None) -> int | None:
+    """Перевіряє Telegram initData (HMAC-SHA256 з ключем HMAC("WebAppData", BOT_TOKEN), свіжість auth_date).
+    Повертає id користувача або None, якщо підпис хибний / дані застарілі."""
+    try:
+        pairs = dict(parse_qsl(raw or "", keep_blank_values=True, strict_parsing=True))
+    except ValueError:
+        return None
+    received = pairs.pop("hash", "")
+    if not received:
+        return None
+    check = "\n".join(f"{k}={v}" for k, v in sorted(pairs.items()))
+    secret = hmac.new(b"WebAppData", BOT_TOKEN.encode(), hashlib.sha256).digest()
+    expected = hmac.new(secret, check.encode(), hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(expected.encode(), received.encode("ascii", "ignore")):
+        return None
+    try:
+        age = time.time() - int(pairs.get("auth_date", "0"))
+        if age > (INIT_DATA_MAX_AGE if max_age is None else max_age) or age < -300:
+            return None
+        return int(json.loads(pairs.get("user", "{}"))["id"])
+    except (ValueError, KeyError, TypeError):
+        return None
 
 
 def webapp_url_for(user_id: int) -> str:
@@ -322,7 +365,14 @@ CREATE TABLE IF NOT EXISTS promo_codes (
     value      INTEGER NOT NULL,
     max_uses   INTEGER,
     used       INTEGER NOT NULL DEFAULT 0,
-    created_at INTEGER NOT NULL
+    created_at INTEGER NOT NULL,
+    per_user   INTEGER NOT NULL DEFAULT 1
+);
+CREATE TABLE IF NOT EXISTS coupon_uses (
+    code    TEXT    NOT NULL,
+    user_id INTEGER NOT NULL,
+    used_at INTEGER NOT NULL,
+    PRIMARY KEY (code, user_id)
 )
 """
 
@@ -332,7 +382,7 @@ PROMO_COLS = ("user_id", "code", "issued_at", "expires_at", "reminded")
 CART_COLS = ("user_id", "item_count", "updated_at")
 ORDER_COLS = ("id", "user_id", "created_at", "total", "promo_code", "payload", "details", "ttn")
 PRODUCT_COLS = ("id", "name", "price", "desc", "img", "emoji", "available", "pos", "old_price")
-COUPON_COLS = ("code", "kind", "value", "max_uses", "used", "created_at")
+COUPON_COLS = ("code", "kind", "value", "max_uses", "used", "created_at", "per_user")
 
 
 # ----------------------------------------------------------------------
@@ -369,11 +419,16 @@ def coupon_label(coupon: dict) -> str:
 
 
 COUPON_MESSAGES = {
+    "used": "Ви вже користувались цим промокодом.",
     "empty": "Введіть промокод.",
     "wheel": "Коди з Колеса Фортуни не приймаються як промокоди: бонус з Колеса застосовується автоматично.",
     "not_found": "Такого промокоду не існує або він уже не діє.",
     "exhausted": "Цей промокод уже вичерпано.",
 }
+
+
+class PromoGone(Exception):
+    """Бонус Колеса, за яким пораховано знижку, уже використано в іншому замовленні або він згорів."""
 
 
 class CouponUnavailable(Exception):
@@ -423,6 +478,11 @@ class Database:
             self.conn.execute("SELECT pos FROM products LIMIT 1").fetchall()
         except Exception:
             self.conn.execute("ALTER TABLE products ADD COLUMN pos INTEGER NOT NULL DEFAULT 0")
+            self.conn.commit()
+        try:                                           # міграція: promo_codes.per_user (1 = код діє один раз на клієнта)
+            self.conn.execute("SELECT per_user FROM promo_codes LIMIT 1").fetchall()
+        except Exception:
+            self.conn.execute("ALTER TABLE promo_codes ADD COLUMN per_user INTEGER NOT NULL DEFAULT 1")
             self.conn.commit()
         try:                                           # міграція існуючих баз: колонка old_price (стара ціна для знижки)
             self.conn.execute("SELECT old_price FROM products LIMIT 1").fetchall()
@@ -684,12 +744,23 @@ class Database:
         now = int(time.time())
         with self.tx():
             if coupon:
-                row = self._one("SELECT used, max_uses FROM promo_codes WHERE code=?", (coupon,), ("used", "max_uses"))
+                row = self._one("SELECT used, max_uses, per_user FROM promo_codes WHERE code=?", (coupon,),
+                                ("used", "max_uses", "per_user"))
                 if not row:
                     raise CouponUnavailable("not_found")
                 if row["max_uses"] is not None and row["used"] >= row["max_uses"]:
                     raise CouponUnavailable("exhausted")
+                if row["per_user"] and self.execute("SELECT 1 FROM coupon_uses WHERE code=? AND user_id=?",
+                                                    (coupon, user_id)).fetchone():
+                    raise CouponUnavailable("used")                  # цей клієнт уже застосовував код
                 self.execute("UPDATE promo_codes SET used = used + 1 WHERE code=?", (coupon,))
+                self.execute("INSERT OR IGNORE INTO coupon_uses(code, user_id, used_at) VALUES (?,?,?)", (coupon, user_id, now))
+            elif promo_code:
+                # Бонус Колеса одноразовий: перевіряємо в ТІЙ САМІЙ транзакції, що він ще існує (захист від гонки
+                # «два замовлення одночасно, обидва зі знижкою»), і лише тоді погашаємо.
+                if not self.execute("SELECT 1 FROM promos WHERE user_id=? AND code=? AND expires_at>?",
+                                    (user_id, promo_code, now)).fetchone():
+                    raise PromoGone()
             self.execute(
                 "INSERT INTO orders(user_id, created_at, total, promo_code, payload, details) VALUES (?,?,?,?,?,?)",
                 (user_id, now, total, promo_code, payload, details or None))
@@ -798,8 +869,9 @@ class Database:
         with self.lock:
             return self._one(f"SELECT {_sel(COUPON_COLS)} FROM promo_codes WHERE code=?", (code,), COUPON_COLS)
 
-    def check_coupon(self, raw_code: object) -> tuple[str, dict | None]:
-        """Єдина перевірка промокоду (і для Mini App, і для замовлення). Статуси: ok | empty | wheel | not_found | exhausted."""
+    def check_coupon(self, raw_code: object, user_id: int | None = None) -> tuple[str, dict | None]:
+        """Єдина перевірка промокоду (і для Mini App, і для замовлення).
+        Статуси: ok | empty | wheel | not_found | exhausted | used (клієнт уже застосовував цей код)."""
         code = normalize_code(raw_code)
         if not code:
             return "empty", None
@@ -810,18 +882,23 @@ class Database:
             return "not_found", None
         if row["max_uses"] is not None and row["used"] >= row["max_uses"]:
             return "exhausted", row
+        if user_id is not None and row["per_user"]:
+            with self.lock:
+                if self.execute("SELECT 1 FROM coupon_uses WHERE code=? AND user_id=?", (code, int(user_id))).fetchone():
+                    return "used", row
         return "ok", row
 
     def list_coupons(self) -> list[dict]:
         with self.lock:
             return self._all(f"SELECT {_sel(COUPON_COLS)} FROM promo_codes ORDER BY created_at, code", (), COUPON_COLS)
 
-    def add_coupon(self, code: str, kind: str, value: int, max_uses: int | None) -> bool:
+    def add_coupon(self, code: str, kind: str, value: int, max_uses: int | None, per_user: bool = True) -> bool:
         with self.tx():
             if self.execute("SELECT 1 FROM promo_codes WHERE code=?", (code,)).fetchone():
                 return False
-            self.execute("INSERT INTO promo_codes(code, kind, value, max_uses, used, created_at) VALUES (?,?,?,?,0,?)",
-                         (code, kind, int(value), max_uses, int(time.time())))
+            self.execute("DELETE FROM coupon_uses WHERE code=?", (code,))          # старі сліди видаленого коду
+            self.execute("INSERT INTO promo_codes(code, kind, value, max_uses, used, created_at, per_user) "
+                         "VALUES (?,?,?,?,0,?,?)", (code, kind, int(value), max_uses, int(time.time()), 1 if per_user else 0))
             return True
 
     def delete_coupon(self, code: str) -> dict | None:
@@ -829,6 +906,7 @@ class Database:
             row = self._one(f"SELECT {_sel(COUPON_COLS)} FROM promo_codes WHERE code=?", (code,), COUPON_COLS)
             if row:
                 self.execute("DELETE FROM promo_codes WHERE code=?", (code,))
+                self.execute("DELETE FROM coupon_uses WHERE code=?", (code,))
             return row
 
     def get_order(self, order_id: int) -> dict | None:
@@ -1026,23 +1104,31 @@ def parse_order(raw: str, promo: str | None, products: dict[str, dict], coupon: 
     if not (name and city and branch and sum(c.isdigit() for c in phone) >= 10):
         raise ValueError("Не всі дані клієнта заповнені")
 
-    items, unavailable = [], []
-    for entry in data.get("items") or []:
-        if not isinstance(entry, dict):
+    # Той самий товар у кількох рядках СКЛАДАЄМО в один і лише потім обмежуємо MAX_QTY (інакше ліміт обходився
+    # дублікатами), а кількість різних позицій обмежена (довге замовлення не вміщається в повідомлення адміну).
+    wanted: dict[str, int] = {}
+    raw_items = data.get("items")
+    for entry in (raw_items[:200] if isinstance(raw_items, list) else []):
+        if not isinstance(entry, dict) or isinstance(entry.get("q"), bool):
             continue
         try:
             qty = int(entry.get("q", 0))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):       # OverflowError: JSON 1e999 → inf
             continue
         if qty < 1:
             continue
-        product = products.get(str(entry.get("id")))          # ціна й наявність — ЛИШЕ з бази
+        pid = str(entry.get("id"))[:64]
+        wanted[pid] = min(MAX_QTY, wanted.get(pid, 0) + qty)
+    if len(wanted) > MAX_ORDER_LINES:
+        raise ValueError("Забагато позицій у замовленні")
+    items, unavailable = [], []
+    for pid, qty in wanted.items():
+        product = products.get(pid)                           # ціна й наявність — ЛИШЕ з бази
         if not product:
             unavailable.append("товар, якого вже немає в каталозі")
         elif not product["available"]:
             unavailable.append(product["name"])
         else:
-            qty = min(qty, MAX_QTY)
             items.append({"name": product["name"], "price": product["price"], "qty": qty,
                           "sum": product["price"] * qty})
     if unavailable:                                             # замовлення блокується повністю
@@ -1187,7 +1273,7 @@ async def np_track(ttn: str) -> dict:
     return result
 
 
-TTN_RE = re.compile(r"\d{10,14}")
+TTN_RE = re.compile(r"[0-9]{10,14}")        # [0-9], а не \d: \d у Python приймає й «арабські» цифри
 
 
 def parse_order_ref(ref: str) -> int | None:
@@ -1381,7 +1467,7 @@ ADMIN_HELP = [
         ("/resetprices", "скасувати всі знижки, повернути початкові ціни"),
     ]),
     ("🎟 Промокоди", [
-        ("/addpromo КОД ЗНИЖКА [ліміт]", "створити промокод: 10%, 150₴, за бажанням ліміт використань"),
+        ("/addpromo КОД ЗНИЖКА [ліміт] [multi]", "створити промокод: 10%, 150₴; за замовчуванням 1 раз на клієнта"),
         ("/promos", "список промокодів і скільки разів їх використано"),
         ("/delpromo КОД", "видалити промокод"),
     ]),
@@ -1863,10 +1949,12 @@ async def cmd_resetprices(message: Message, db: Database) -> None:
 
 ADDPROMO_USAGE = (
     "🎟 <b>Створити промокод</b>\n\n"
-    "<code>/addpromo КОД ЗНИЖКА [ліміт]</code>\n"
+    "<code>/addpromo КОД ЗНИЖКА [ліміт] [multi]</code>\n"
     "• <code>/addpromo SPRING10 10%</code> — мінус 10% (число без знака теж відсоток: <code>10</code>)\n"
     "• <code>/addpromo GIFT150 150₴</code> — фіксована сума (також <code>150грн</code>)\n"
-    "• <code>/addpromo VIP15 15% 50</code> — лише на 50 замовлень\n\n"
+    "• <code>/addpromo VIP15 15% 50</code> — лише на 50 замовлень\n"
+    "• <code>/addpromo WELCOME5 5% multi</code> — один клієнт може застосовувати код багато разів "
+    "(без <code>multi</code> код діє <b>один раз на клієнта</b>)\n\n"
     f"Код: 3–20 символів (латиниця, цифри, _ -). Відсоток 1–{COUPON_MAX_PERCENT}. "
     "Коди Колеса Фортуни (VAD10, SECOND20 тощо) використовувати не можна. "
     "На одне замовлення діє лише один бонус: промокод замінює бонус Колеса (той лишається до наступного разу).\n\n"
@@ -1876,6 +1964,10 @@ ADDPROMO_USAGE = (
 @router.message(Command("addpromo"), F.from_user.id == ADMIN_ID)
 async def cmd_addpromo(message: Message, command: CommandObject, db: Database) -> None:
     parts = (command.args or "").split()
+    per_user = True
+    if len(parts) >= 3 and parts[-1].lower() == "multi":
+        per_user = False
+        parts.pop()
     if len(parts) >= 3 and parts[2].lower() in COUPON_UNITS:      # «150 грн» з пробілом
         parts[1] += parts.pop(2)
     if len(parts) not in (2, 3):
@@ -1900,17 +1992,19 @@ async def cmd_addpromo(message: Message, command: CommandObject, db: Database) -
                              f"сума — від 1 до {COUPON_MAX_FIXED} (з ₴ або грн).\n\n" + ADDPROMO_USAGE)
         return
     kind, value = discount
-    if not await dbrun(db.add_coupon, code, kind, value, max_uses):
+    if not await dbrun(db.add_coupon, code, kind, value, max_uses, per_user):
         await message.answer(f"Промокод <b>{esc(code)}</b> уже існує. Спершу видаліть його: <code>/delpromo {esc(code)}</code>")
         return
     limit = f"ліміт: {max_uses} використань" if max_uses else "без ліміту використань"
-    await message.answer(f"✅ Промокод створено: <code>{esc(code)}</code> — {coupon_label({'kind': kind, 'value': value})}, {limit}.")
+    who = "один раз на клієнта" if per_user else "багаторазовий для клієнта"
+    await message.answer(f"✅ Промокод створено: <code>{esc(code)}</code> — {coupon_label({'kind': kind, 'value': value})}, {limit}, {who}.")
 
 
 def coupon_line(c: dict) -> str:
     uses = f"{c['used']}/{c['max_uses']}" if c["max_uses"] else f"{c['used']} (без ліміту)"
     full = " ⛔ вичерпано" if c["max_uses"] and c["used"] >= c["max_uses"] else ""
-    return f"<code>{esc(c['code'])}</code> — {coupon_label(c)} — використано {uses}{full}"
+    who = "1 раз/клієнт" if c.get("per_user", 1) else "багаторазовий"
+    return f"<code>{esc(c['code'])}</code> — {coupon_label(c)} — використано {uses} — {who}{full}"
 
 
 @router.message(Command("promos"), F.from_user.id == ADMIN_ID)
@@ -2411,8 +2505,21 @@ async def busy_uploading(message: Message) -> None:
         await message.answer("⏳ Зачекайте, фото ще завантажуються…")
 
 
+_USER_LOCKS: "weakref.WeakValueDictionary[int, asyncio.Lock]" = weakref.WeakValueDictionary()
+
+
 @router.message(F.web_app_data)
 async def on_web_app_data(message: Message, bot: Bot, db: Database, scheduler: Scheduler) -> None:
+    """Замовлення одного користувача обробляються ПО ЧЕРЗІ: інакше два майже одночасні замовлення прочитали б один
+    і той самий бонус Колеса, і обидва отримали б знижку. (Другий рубіж — перевірка бонусу в consume_order.)"""
+    lock = _USER_LOCKS.get(message.from_user.id)
+    if lock is None:
+        lock = _USER_LOCKS.setdefault(message.from_user.id, asyncio.Lock())
+    async with lock:
+        await _process_order(message, bot, db, scheduler)
+
+
+async def _process_order(message: Message, bot: Bot, db: Database, scheduler: Scheduler) -> None:
     user = message.from_user
     await dbrun(db.upsert_user, user.id, user.first_name or "", user.username)
 
@@ -2425,7 +2532,10 @@ async def on_web_app_data(message: Message, bot: Bot, db: Database, scheduler: S
     coupon = None
     coupon_code = extract_coupon(message.web_app_data.data)
     if coupon_code:
-        status, coupon = await dbrun(db.check_coupon, coupon_code)
+        if not RATE.allow(("coupon", user.id), *COUPON_RATE):         # той самий ліміт, що й у /api/coupon: код не підібрати
+            await message.answer("Забагато спроб з промокодами. Зачекайте хвилину й повторіть.")
+            return
+        status, coupon = await dbrun(db.check_coupon, coupon_code, user.id)
         if status != "ok":
             log.info("Замовлення від %s заблоковано: промокод %s — %s", user.id, coupon_code, status)
             await message.answer(f"😕 Промокод <b>{esc(coupon_code)}</b>: {COUPON_MESSAGES[status]}\n"
@@ -2460,6 +2570,11 @@ async def on_web_app_data(message: Message, bot: Bot, db: Database, scheduler: S
     try:
         order_id, created_at = await dbrun(db.consume_order, user.id, message.web_app_data.data,
                                            order["total"], used_code, details, coupon["code"] if coupon else None)
+    except PromoGone:                                   # бонус Колеса вже витрачено в іншому замовленні / згорів
+        await message.answer("😕 Бонус Колеса вже використано або його термін минув, тому знижку скасовано.\n"
+                             "Відкрийте магазин — ціну буде перераховано — і оформіть замовлення ще раз.",
+                             reply_markup=webapp_keyboard(user.id))
+        return
     except CouponUnavailable as exc:                    # встигли вичерпати/видалити між перевіркою і записом
         await message.answer(f"😕 Промокод <b>{esc(coupon['code'])}</b>: {COUPON_MESSAGES[exc.status]}\n"
                              "Відкрийте магазин, приберіть промокод і оформіть замовлення ще раз.",
@@ -2503,8 +2618,12 @@ async def cors_middleware(request: web.Request, handler):
     if origin and origin == webapp_origin():
         response.headers["Access-Control-Allow-Origin"] = origin
         response.headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
-        response.headers["Access-Control-Allow-Headers"] = "Content-Type"
+        response.headers["Access-Control-Allow-Headers"] = "Content-Type, X-Uid, X-Sig, X-Tg-Init-Data"
+        response.headers["Access-Control-Max-Age"] = "600"
         response.headers["Vary"] = "Origin"
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    if request.path.startswith("/api/"):
+        response.headers.setdefault("Cache-Control", "no-store")      # відповіді API з особистими даними не кешуємо
     return response
 
 
@@ -2515,6 +2634,21 @@ def auth_user(uid_raw, sig) -> int:
         raise web.HTTPBadRequest(text="bad uid")
     if not check_sig(uid, sig):
         raise web.HTTPForbidden(text="bad signature")
+    return uid
+
+
+def request_auth(request: web.Request, body: dict | None = None) -> int:
+    """Користувач із запиту. Облікові дані — у заголовках X-Uid / X-Sig (щоб підпис не потрапляв в URL і логи проксі);
+    для сумісності приймаються й тіло POST, і query. Якщо передано Telegram initData — його підпис перевіряється
+    і має належати тому самому користувачу."""
+    h, q, b = request.headers, request.query, body or {}
+    uid = auth_user(h.get("X-Uid") or b.get("uid") or q.get("uid"), h.get("X-Sig") or b.get("sig") or q.get("sig"))
+    init = h.get("X-Tg-Init-Data")
+    if init:
+        if verify_init_data(init) != uid:
+            raise web.HTTPForbidden(text="bad init data")
+    elif REQUIRE_INIT_DATA:
+        raise web.HTTPForbidden(text="init data required")
     return uid
 
 
@@ -2544,7 +2678,8 @@ async def api_health(_: web.Request) -> web.Response:
 
 async def api_state(request: web.Request) -> web.Response:
     db: Database = request.app["db"]
-    uid = auth_user(request.query.get("uid"), request.query.get("sig"))
+    uid = request_auth(request)
+    rate_limit(uid, "state")
     await dbrun(db.ensure_user, uid)
     return web.json_response(await state_payload(db, uid))
 
@@ -2553,10 +2688,11 @@ async def api_spin(request: web.Request) -> web.Response:
     db: Database = request.app["db"]
     scheduler: Scheduler = request.app["scheduler"]
     data = await read_json(request)
-    uid = auth_user(data.get("uid"), data.get("sig"))
+    uid = request_auth(request, data)
+    rate_limit(uid, "spin")
 
     # Приз обирає СЕРВЕР за вагами — клієнт на результат вплинути не може
-    code = random.choices(list(PRIZES), weights=[p["weight"] for p in PRIZES.values()])[0]
+    code = secrets.SystemRandom().choices(list(PRIZES), weights=[p["weight"] for p in PRIZES.values()])[0]   # CSPRNG: призи непередбачувані
     status, promo = await dbrun(db.spin, uid, code)
 
     if status == "ok":
@@ -2579,7 +2715,8 @@ async def api_spin(request: web.Request) -> web.Response:
 async def api_orders(request: web.Request) -> web.Response:
     """Історія замовлень користувача для Mini App (від нових до старих)."""
     db: Database = request.app["db"]
-    uid = auth_user(request.query.get("uid"), request.query.get("sig"))
+    uid = request_auth(request)
+    rate_limit(uid, "orders")
     rows = await dbrun(db.get_user_orders, uid, 20)
     products = await dbrun(db.get_products_map)
     return web.json_response({"ok": True, "orders": [order_view(r, products) for r in rows]})
@@ -2588,7 +2725,8 @@ async def api_orders(request: web.Request) -> web.Response:
 async def api_track(request: web.Request) -> web.Response:
     """Статус посилки Нової Пошти для Mini App. Відстежувати можна лише ТТН зі СВОЇХ замовлень."""
     db: Database = request.app["db"]
-    uid = auth_user(request.query.get("uid"), request.query.get("sig"))
+    uid = request_auth(request)
+    rate_limit(uid, "track")
     ttn = re.sub(r"\s+", "", request.query.get("ttn", ""))
     if not TTN_RE.fullmatch(ttn):
         raise web.HTTPBadRequest(text="bad ttn")
@@ -2607,31 +2745,50 @@ async def api_products(request: web.Request) -> web.Response:
     return web.json_response({"ok": True, "products": products}, headers={"Cache-Control": "no-store"})
 
 
-COUPON_HITS: dict[int, list[float]] = {}
+COUPON_HITS: dict = {}                                    # сумісність: те саме сховище, що й у RATE
 COUPON_RATE = (12, 60)       # не більше 12 перевірок промокоду за 60 с на користувача (захист від підбору кодів)
 
 
+class RateLimiter:
+    """Ковзне вікно в пам'яті: allow(ключ, ліміт, вікно_секунд). Ключ — (назва_дії, id користувача)."""
+
+    def __init__(self, store: dict) -> None:
+        self.hits = store
+
+    def allow(self, key: object, limit: int, window: int = 60) -> bool:
+        now = time.time()
+        hits = [t for t in self.hits.get(key, []) if now - t < window]
+        if len(hits) >= limit:
+            self.hits[key] = hits
+            return False
+        hits.append(now)
+        self.hits[key] = hits
+        if len(self.hits) > 5000:                          # дрібне прибирання, щоб словник не ріс безкінечно
+            for k in [k for k, v in self.hits.items() if not v or now - v[-1] > 600]:
+                self.hits.pop(k, None)
+        return True
+
+
+RATE = RateLimiter(COUPON_HITS)
+API_LIMITS = {"state": 40, "orders": 20, "track": 10, "spin": 20, "cart": 120}     # запитів за хвилину на користувача
+
+
+def rate_limit(uid: int, action: str) -> None:
+    if not RATE.allow((action, uid), API_LIMITS[action], 60):
+        raise web.HTTPTooManyRequests(text="too many requests")
+
+
 def coupon_rate_ok(uid: int) -> bool:
-    now = time.time()
-    hits = [t for t in COUPON_HITS.get(uid, []) if now - t < COUPON_RATE[1]]
-    if len(hits) >= COUPON_RATE[0]:
-        COUPON_HITS[uid] = hits
-        return False
-    hits.append(now)
-    COUPON_HITS[uid] = hits
-    if len(COUPON_HITS) > 5000:                           # дрібне прибирання, щоб словник не ріс безкінечно
-        for key in [k for k, v in COUPON_HITS.items() if not v or now - v[-1] > COUPON_RATE[1]]:
-            COUPON_HITS.pop(key, None)
-    return True
+    return RATE.allow(("coupon", uid), *COUPON_RATE)
 
 
 async def api_coupon(request: web.Request) -> web.Response:
     """Перевірка промокоду для Mini App (показати знижку до оформлення). Остаточна перевірка — при замовленні."""
     db: Database = request.app["db"]
-    uid = auth_user(request.query.get("uid"), request.query.get("sig"))
+    uid = request_auth(request)
     if not coupon_rate_ok(uid):
         return web.json_response({"ok": False, "error": "rate"}, headers={"Cache-Control": "no-store"})
-    status, row = await dbrun(db.check_coupon, request.query.get("code", ""))
+    status, row = await dbrun(db.check_coupon, request.query.get("code", ""), uid)
     if status != "ok":
         return web.json_response({"ok": False, "error": status}, headers={"Cache-Control": "no-store"})
     return web.json_response({"ok": True, "code": row["code"], "kind": row["kind"], "value": row["value"]},
@@ -2643,7 +2800,8 @@ async def api_cart(request: web.Request) -> web.Response:
     db: Database = request.app["db"]
     scheduler: Scheduler = request.app["scheduler"]
     data = await read_json(request)
-    uid = auth_user(data.get("uid"), data.get("sig"))
+    uid = request_auth(request, data)
+    rate_limit(uid, "cart")
     try:
         count = max(0, min(int(data.get("count", 0)), 99))
     except (TypeError, ValueError):
@@ -2670,7 +2828,8 @@ async def start_http_server(db: Database, scheduler: Scheduler) -> web.AppRunner
     app.router.add_get("/api/coupon", api_coupon)
     app.router.add_post("/api/spin", api_spin)
     app.router.add_post("/api/cart", api_cart)
-    runner = web.AppRunner(app)
+    # access_log=None: інакше кожен запит (з uid та sig в URL) потрапляв би в логи сервера/Render
+    runner = web.AppRunner(app, access_log=None)
     await runner.setup()
     port = int(os.getenv("PORT", "10000"))        # Render сам задає PORT
     await web.TCPSite(runner, "0.0.0.0", port).start()
@@ -2683,7 +2842,9 @@ async def main() -> None:
     if "ВСТАВТЕ" in BOT_TOKEN:
         raise SystemExit("Вкажіть BOT_TOKEN (змінна середовища або рядок у bot.py)")
     if ADMIN_ID == 123456789:
-        log.warning("ADMIN_ID не змінено — замовлення не дійдуть до вас!")
+        # Раніше лише попередження. Але 123456789 — чийсь реальний Telegram-ID: з цим значенням адмін-команди
+        # (включно з /backup) були б доступні стороннім. Запуск без власного ADMIN_ID заборонено.
+        raise SystemExit("Вкажіть свій ADMIN_ID (змінна середовища або рядок у bot.py) — значення за замовчуванням небезпечне")
     if "ВАШ_НІК" in WEBAPP_URL:
         log.warning("WEBAPP_URL не змінено — кнопка відкриватиме неіснуючу сторінку!")
     if not imgbb_ready():

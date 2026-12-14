@@ -784,7 +784,7 @@ function shareLink(text) {
   const link = `https://t.me/${CONFIG.BOT_USERNAME}` + (uid ? `?start=ref_${uid}` : '');
   const url = 'https://t.me/share/url?url=' + encodeURIComponent(link) + '&text=' + encodeURIComponent(text);
   if (tg && tg.openTelegramLink) tg.openTelegramLink(url);
-  else window.open(url, '_blank');
+  else window.open(url, '_blank', 'noopener,noreferrer');
 }
 
 /* ================================================================
@@ -800,8 +800,17 @@ let state = { prize: null, expires: 0, used: 0, max: CONFIG.DEFAULT_SPINS };
    (наприклад, відкрили сторінку в браузері) працює локальний режим.
    ---------------------------------------------------------------- */
 const QS = new URLSearchParams(location.search);
-const SERVER = (QS.get('uid') && QS.get('sig') && QS.get('api'))
-  ? { uid: QS.get('uid'), sig: QS.get('sig'), api: QS.get('api').replace(/\/+$/, '') } : null;
+// Адреса API береться з посилання, яке видає бот. Приймаємо лише https (або localhost для розробки), щоб підмінене
+// посилання не змусило застосунок слати облікові дані по відкритому каналу чи на довільний http-хост.
+const apiBase = (raw) => {
+  try {
+    const u = new URL(raw);
+    const local = u.hostname === 'localhost' || u.hostname === '127.0.0.1';
+    return (u.protocol === 'https:' || (local && u.protocol === 'http:')) ? u.origin : '';
+  } catch (e) { return ''; }
+};
+const SERVER = (QS.get('uid') && QS.get('sig') && apiBase(QS.get('api')))
+  ? { uid: QS.get('uid'), sig: QS.get('sig'), api: apiBase(QS.get('api')) } : null;
 let serverMode = !!SERVER;
 let syncFailed = false;        // не вдалося отримати спроби з сервера → колесо заблоковане
 // До відповіді сервера спроб НЕМАЄ: жодних «початкових» значень на клієнті (local-режим — лише для перегляду в браузері).
@@ -813,13 +822,14 @@ async function api(path, body, opts) {
   const timer = setTimeout(() => ctl.abort(), opts.timeout || 20000);
   try {
     let res;
+    const auth = { 'X-Uid': String(SERVER.uid), 'X-Sig': String(SERVER.sig) };   // не в URL: query потрапляє в логи проксі
+    if (tg && tg.initData) auth['X-Tg-Init-Data'] = tg.initData;                  // сервер перевірить підпис Telegram
     if (body === undefined) {
-      const sep = path.includes('?') ? '&' : '?';
-      res = await fetch(`${SERVER.api}${path}${sep}uid=${encodeURIComponent(SERVER.uid)}&sig=${encodeURIComponent(SERVER.sig)}`, { signal: ctl.signal });
+      res = await fetch(SERVER.api + path, { headers: auth, signal: ctl.signal });
     } else {
       res = await fetch(SERVER.api + path, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: Object.assign({ 'Content-Type': 'application/json' }, auth),
         body: JSON.stringify(Object.assign({ uid: SERVER.uid, sig: SERVER.sig }, body)),
         signal: ctl.signal,
         keepalive: !!opts.keepalive
@@ -1353,6 +1363,7 @@ const COUPON_ERR = {
   wheel: 'Коди з Колеса Фортуни не приймаються як промокоди: бонус з Колеса застосовується автоматично.',
   not_found: 'Такого промокоду не існує або він уже не діє.',
   exhausted: 'Цей промокод уже вичерпано.',
+  used: 'Ви вже користувались цим промокодом.',
   rate: 'Забагато спроб. Зачекайте хвилину й повторіть.'
 };
 const couponValueText = (c) => (c.kind === 'percent' ? `−${c.value}%` : `−${money(c.value)}`);
@@ -1470,7 +1481,7 @@ function renderCartUI(bump) {
           <div class="thumb">${esc(p.emoji)}</div>
           <div class="ci-info"><div class="ci-name">${esc(p.name)}</div><div class="ci-price">${money(p.price)}</div></div>
           <div class="qty">
-            <button data-minus="${id}" aria-label="Менше">−</button><span>${cart[id]}</span><button data-plus="${id}" aria-label="Більше">+</button>
+            <button data-minus="${esc(id)}" aria-label="Менше">−</button><span>${Number(cart[id])}</span><button data-plus="${esc(id)}" aria-label="Більше">+</button>
           </div>
         </div>`;
     }).join('');
@@ -1549,7 +1560,7 @@ function openChannel() {
   }
   tap('light');
   if (tg && tg.openTelegramLink && /^https?:\/\/t\.me\//i.test(url)) tg.openTelegramLink(url);   // офіційний метод Telegram
-  else window.open(url, '_blank');                                                                 // поза Telegram
+  else window.open(url, '_blank', 'noopener,noreferrer');                                                                 // поза Telegram
 }
 
 /* ----- Мої замовлення (з сервера бота) ----- */
@@ -1646,7 +1657,6 @@ function submitOrder() {
     if (t.code) { state.prize = null; state.expires = 0; saveState(); }
     tg.sendData(json); // Telegram закриє Mini App і передасть дані боту
   } else {
-    console.log('Order JSON:', json);
     alert('Поза Telegram дані не відправляються.\n\nJSON замовлення:\n' + json);
   }
 }
