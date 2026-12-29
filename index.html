@@ -2182,6 +2182,27 @@ if (serverMode) {
   loadState();
   updateBonusUI();
 }
+
+/* Присутність: раз на 60 с, ПОКИ застосунок активний (вкладка видима й Telegram його не згорнув), та одразу при
+   поверненні в нього. Сервер оновлює last_seen_at → в адмінському /stats видно, скільки людей онлайн зараз.
+   Помилки ігноруємо: пінг не повинен нічого ламати чи показувати користувачу. */
+if (serverMode) {
+  let tgActive = true, lastPing = 0;
+  const ping = () => {
+    if (document.hidden || !tgActive || Date.now() - lastPing < 15000) return;   // не активні / щойно пінгували
+    lastPing = Date.now();
+    api('/api/ping', {}, { timeout: 8000 }).catch(() => {});
+  };
+  try {                                              // Bot API 8.0+: Telegram повідомляє про згортання Mini App
+    if (tg && tg.onEvent) {
+      tg.onEvent('deactivated', () => { tgActive = false; });
+      tg.onEvent('activated', () => { tgActive = true; ping(); });
+    }
+  } catch (e) { /* старі клієнти: покладаємось на visibilitychange */ }
+  document.addEventListener('visibilitychange', ping);
+  ping();
+  setInterval(ping, 60000);
+}
 </script>
 </body>
 </html>

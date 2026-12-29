@@ -13,6 +13,8 @@ vadrine — серверна частина Telegram Mini App (aiogram 3 + SQLit
   • відстежує посилки Нової Пошти за ТТН: /setttn (адмін) + кнопка «Відстежити посилку» в Mini App;
   • каталог товарів лежить у базі й змінюється командами /products, /toggleproduct, /setprice, /setdiscount, /saleall (без перезапуску);
   • промокоди адміна (/addpromo, /promos, /delpromo) діють окремо від бонусів Колеса: один бонус на замовлення;
+  • статистика активності (/stats): last_seen_at оновлює middleware та /api/ping Mini App;
+  • розсилки (/broadcast): текст, фото або альбом із підписом усім користувачам, із прев'ю та підтвердженням;
   • показує історію замовлень: /myorders у чаті та вкладка «Мої замовлення» в Mini App;
   • приймає замовлення з Mini App (F.web_app_data), перераховує суму сам і
     шле красиве повідомлення адміну та подяку клієнту.
@@ -56,16 +58,17 @@ from zoneinfo import ZoneInfo
 
 import aiohttp                # встановлюється разом з aiogram
 from aiohttp import web
-from aiogram import Bot, Dispatcher, F, Router
+from aiogram import BaseMiddleware, Bot, Dispatcher, F, Router
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
-from aiogram.exceptions import TelegramAPIError, TelegramForbiddenError
-from aiogram.filters import Command, CommandObject, CommandStart
+from aiogram.exceptions import (TelegramAPIError, TelegramBadRequest, TelegramForbiddenError, TelegramNetworkError,
+                                TelegramRetryAfter)
+from aiogram.filters import Command, CommandObject, CommandStart, StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import (BotCommand, BotCommandScopeChat, BotCommandScopeDefault, CallbackQuery, FSInputFile,
-                           InlineKeyboardButton, InlineKeyboardMarkup, KeyboardButton,
-                           Message, ReplyKeyboardMarkup, WebAppInfo)
+                           InlineKeyboardButton, InlineKeyboardMarkup, InputMediaPhoto,
+                           KeyboardButton, Message, ReplyKeyboardMarkup, WebAppInfo)
 
 # ======================================================================
 # НАЛАШТУВАННЯ — ВСТАВТЕ СВОЇ ДАНІ
@@ -182,6 +185,8 @@ PROMO_TTL = 24 * 60 * 60     # життя промокоду: 24 години
 REMINDER_DELAY = 30 * 60     # нагадування про кошик: 30 хвилин
 DEFAULT_SPINS = 1            # скільки спроб у НОВОГО користувача (хочете більше — поставте 3, 5…)
 MAX_REFERRALS = 10           # ліміт бонусних спроб за запрошення (захист від накруток)
+ONLINE_WINDOW = 300             # «онлайн зараз» = активність за останні 5 хвилин
+ACTIVITY_THROTTLE = 20         # не частіше разу на 20 с пишемо last_seen_at одного користувача (економимо БД)
 MAX_QTY = 20                 # максимум штук одного товару в замовленні
 MAX_ORDER_LINES = 30         # максимум різних позицій в одному замовленні
 
@@ -324,7 +329,9 @@ CREATE TABLE IF NOT EXISTS users (
     spins_used  INTEGER NOT NULL DEFAULT 0,
     referred_by INTEGER,
     referrals   INTEGER NOT NULL DEFAULT 0,
-    created_at  INTEGER NOT NULL
+    created_at  INTEGER NOT NULL,
+    blocked     INTEGER NOT NULL DEFAULT 0,
+    last_seen_at INTEGER
 );
 CREATE TABLE IF NOT EXISTS promos (
     user_id    INTEGER PRIMARY KEY,
@@ -479,6 +486,22 @@ class Database:
         except Exception:
             self.conn.execute("ALTER TABLE products ADD COLUMN pos INTEGER NOT NULL DEFAULT 0")
             self.conn.commit()
+        try:                                           # міграція: users.last_seen_at (остання активність: бот або Mini App)
+            self.conn.execute("SELECT last_seen_at FROM users LIMIT 1").fetchall()
+        except Exception:
+            self.conn.execute("ALTER TABLE users ADD COLUMN last_seen_at INTEGER")
+            # Для наявних користувачів справжня остання активність невідома. Нижня межа, яка точно правдива, — момент
+            # реєстрації або останнє замовлення (ми знаємо, що людина тоді була в боті). Так /stats не стартує з нулів.
+            self.conn.execute("UPDATE users SET last_seen_at = MAX(created_at, COALESCE("
+                              "(SELECT MAX(o.created_at) FROM orders o WHERE o.user_id = users.user_id), 0))")
+            self.conn.commit()
+        try:                                           # міграція: users.blocked (1 = користувач заблокував бота — розсилки його пропускають)
+            self.conn.execute("SELECT blocked FROM users LIMIT 1").fetchall()
+        except Exception:
+            self.conn.execute("ALTER TABLE users ADD COLUMN blocked INTEGER NOT NULL DEFAULT 0")
+            self.conn.commit()
+        self.conn.execute("CREATE INDEX IF NOT EXISTS idx_users_last_seen ON users(last_seen_at)")
+        self.conn.commit()
         try:                                           # міграція: promo_codes.per_user (1 = код діє один раз на клієнта)
             self.conn.execute("SELECT per_user FROM promo_codes LIMIT 1").fetchall()
         except Exception:
@@ -619,13 +642,48 @@ class Database:
         with self.tx():
             exists = self.execute("SELECT 1 FROM users WHERE user_id=?", (user_id,)).fetchone()
             if exists:
-                self.execute("UPDATE users SET first_name=?, username=? WHERE user_id=?",
-                             (first_name, username, user_id))
+                # blocked=0: людина знову пише боту (розблокувала його) — повертаємо її в розсилки
+                self.execute("UPDATE users SET first_name=?, username=?, blocked=0, last_seen_at=? WHERE user_id=?",
+                             (first_name, username, int(time.time()), user_id))
                 return False
+            now = int(time.time())
             self.execute(
-                "INSERT INTO users(user_id, first_name, username, spins_total, created_at) VALUES (?,?,?,?,?)",
-                (user_id, first_name, username, DEFAULT_SPINS, int(time.time())))
+                "INSERT INTO users(user_id, first_name, username, spins_total, created_at, last_seen_at) VALUES (?,?,?,?,?,?)",
+                (user_id, first_name, username, DEFAULT_SPINS, now, now))
             return True
+
+    def touch_user(self, user_id: int, now: int | None = None) -> None:
+        """last_seen_at = зараз. Лише для вже наявних користувачів (рядок створює /start), нових не створює."""
+        with self.tx():
+            self.execute("UPDATE users SET last_seen_at=? WHERE user_id=?", (int(now or time.time()), int(user_id)))
+
+    def activity_stats(self, now: int | None = None) -> dict:
+        """Лічильники активності одним запитом. Вікна вкладені: online ⊆ day ⊆ week ⊆ month."""
+        now = int(now or time.time())
+        sql = ("SELECT COUNT(*),"
+               " COALESCE(SUM(CASE WHEN last_seen_at >= ? THEN 1 ELSE 0 END), 0),"
+               " COALESCE(SUM(CASE WHEN last_seen_at >= ? THEN 1 ELSE 0 END), 0),"
+               " COALESCE(SUM(CASE WHEN last_seen_at >= ? THEN 1 ELSE 0 END), 0),"
+               " COALESCE(SUM(CASE WHEN last_seen_at >= ? THEN 1 ELSE 0 END), 0),"
+               " COALESCE(SUM(CASE WHEN created_at >= ? THEN 1 ELSE 0 END), 0),"
+               " COALESCE(SUM(CASE WHEN blocked = 1 THEN 1 ELSE 0 END), 0) FROM users")
+        with self.lock:
+            row = self.execute(sql, (now - ONLINE_WINDOW, now - 86400, now - 7 * 86400, now - 30 * 86400, now - 86400)).fetchone()
+        keys = ("total", "online", "day", "week", "month", "new_day", "blocked")
+        return {k: int(v) for k, v in zip(keys, row)}
+
+    def broadcast_recipients(self) -> list[int]:
+        """Усі, кому можна розсилати: хто запускав бота й не заблокував його."""
+        with self.lock:
+            return [int(r[0]) for r in self.execute("SELECT user_id FROM users WHERE blocked=0 ORDER BY user_id").fetchall()]
+
+    def mark_blocked(self, user_ids: list[int]) -> None:
+        """Позначає тих, хто заблокував бота: наступні розсилки їх пропускають (до нового /start)."""
+        if not user_ids:
+            return
+        with self.tx():
+            for uid in user_ids:
+                self.execute("UPDATE users SET blocked=1 WHERE user_id=?", (int(uid),))
 
     def ensure_user(self, user_id: int) -> None:
         with self.tx():
@@ -1453,7 +1511,7 @@ ADMIN_HELP = [
         ("/products", "список товарів з id, цінами та наявністю"),
         ("/addproduct", "додати товар покроково, з фото (або в один рядок: id | ціна | назва | опис)"),
         ("/editproduct id", "змінити назву, ціну, опис чи фото товару"),
-        ("/cancel", "скасувати поточний діалог додавання / редагування"),
+        ("/cancel", "скасувати поточний діалог (товар, розсилка)"),
         ("/toggleproduct id", "змінити наявність (є / немає)"),
         ("/moveproduct id позиція", "перемістити товар (число, up, down, top, bottom)"),
         ("/setimg id посилання", "змінити фото товару (кілька — через кому)"),
@@ -1475,6 +1533,13 @@ ADMIN_HELP = [
         ("/give id або @username [кількість]", "видати спроби колеса (мінус — забрати)"),
         ("/giveall кількість", "акція: додати спроби всім користувачам"),
         ("/spins id або @username", "стан користувача: спроби, промокод, реферали"),
+    ]),
+    ("📊 Статистика", [
+        ("/stats", "активність: онлайн зараз, за 24 год / 7 / 30 днів, усього користувачів"),
+    ]),
+    ("📣 Розсилка", [
+        ("/broadcast", "розсилка всім користувачам: текст, фото або альбом з підписом (спершу прев'ю)"),
+        ("/stopbroadcast", "зупинити розсилку, що триває"),
     ]),
     ("🗄 Сервіс", [
         ("/backup", "надіслати свіжу копію бази vadrine.db"),
@@ -2085,6 +2150,328 @@ async def cmd_backup(message: Message, db: Database) -> None:
 
 
 # ======================================================================
+# АКТИВНІСТЬ КОРИСТУВАЧІВ: last_seen_at оновлюється при будь-якій взаємодії з ботом (middleware) та при запитах
+# Mini App (API + /api/ping раз на 60 с). Запис — не частіше разу на ACTIVITY_THROTTLE секунд на користувача.
+# ======================================================================
+_LAST_TOUCH: dict[int, float] = {}
+
+
+async def record_activity(db: Database, user_id: int, force: bool = False) -> None:
+    now = time.monotonic()
+    if not force and now - _LAST_TOUCH.get(user_id, -1e9) < ACTIVITY_THROTTLE:
+        return
+    _LAST_TOUCH[user_id] = now
+    if len(_LAST_TOUCH) > 20000:                              # дрібне прибирання, щоб словник не ріс безкінечно
+        for uid in [u for u, t in _LAST_TOUCH.items() if now - t > 600]:
+            _LAST_TOUCH.pop(uid, None)
+    try:
+        await dbrun(db.touch_user, user_id)
+    except Exception:                                          # збій статистики ніколи не ламає відповідь користувачу
+        log.warning("Не вдалося оновити last_seen_at для %s", user_id, exc_info=True)
+
+
+class ActivityMiddleware(BaseMiddleware):
+    """Outer-middleware: кожне повідомлення / натискання кнопки в ПРИВАТНОМУ чаті з ботом = користувач активний."""
+
+    async def __call__(self, handler, event, data):
+        user, db = data.get("event_from_user"), data.get("db")
+        chat = getattr(event, "chat", None) or getattr(getattr(event, "message", None), "chat", None)
+        if user is not None and db is not None and not user.is_bot and (chat is None or chat.type == "private"):
+            await record_activity(db, user.id)
+        return await handler(event, data)
+
+
+router.message.outer_middleware(ActivityMiddleware())
+router.callback_query.outer_middleware(ActivityMiddleware())
+
+
+# ---------- /stats: статистика активності (тільки адмін) ----------
+STATS_KB = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🔄 Оновити", callback_data="stats:refresh")]])
+
+
+async def stats_text(db: Database) -> str:
+    st = await dbrun(db.activity_stats)
+    lines = ["📊 <b>Статистика VADRINE</b>", "",
+             f"🟢 Онлайн зараз (5 хв): <b>{st['online']}</b>",
+             f"📅 За сьогодні (24 год): <b>{st['day']}</b>",
+             f"🗓 За тиждень (7 днів): <b>{st['week']}</b>",
+             f"📆 За місяць (30 днів): <b>{st['month']}</b>", "",
+             f"👥 Всього користувачів у базі: <b>{st['total']}</b> (+{st['new_day']} нових за сьогодні)"]
+    if st["blocked"]:
+        lines.append(f"🚫 Заблокували бота: {st['blocked']}")
+    lines += ["", f"🕒 Оновлено: {datetime.now(KYIV).strftime('%H:%M:%S')}"]
+    return "\n".join(lines)
+
+
+@router.message(Command("stats"), F.from_user.id == ADMIN_ID)
+async def cmd_stats(message: Message, db: Database) -> None:
+    await message.answer(await stats_text(db), reply_markup=STATS_KB)
+
+
+@router.callback_query(F.data == "stats:refresh", F.from_user.id == ADMIN_ID)
+async def on_stats_refresh(callback: CallbackQuery, db: Database) -> None:
+    """«🔄 Оновити»: редагує те саме повідомлення актуальними цифрами."""
+    if not isinstance(callback.message, Message):
+        await callback.answer("Повідомлення вже недоступне. Надішліть /stats ще раз.", show_alert=True)
+        return
+    try:
+        await callback.message.edit_text(await stats_text(db), reply_markup=STATS_KB)
+        await callback.answer("Оновлено")
+    except TelegramBadRequest as exc:
+        if "not modified" in str(exc).lower():                 # ті самі цифри в ту саму секунду
+            await callback.answer("Без змін")
+        else:
+            raise
+
+
+# ======================================================================
+# РОЗСИЛКИ (тільки адмін): /broadcast → пост → прев'ю → «✅ Розіслати» → звіт.
+# Пост — текст, одне фото або альбом фото (2–10) з підписом; HTML-форматування зберігається.
+# Користувачі беруться з таблиці users (user_id зберігається при /start). Хто заблокував бота — позначається
+# (users.blocked=1) і пропускається в наступних розсилках, доки не напише боту знову.
+# ======================================================================
+BROADCAST_DELAY = 0.05          # пауза між отримувачами (для альбому множиться на кількість фото: Telegram рахує кожне)
+BROADCAST_ALBUM_WAIT = 1.0      # скільки секунд чекаємо решту фото альбому після останньої частини
+BROADCAST_MAX_RETRIES = 8       # повторів на одного отримувача (flood-wait / мережа)
+CAPTION_LIMIT, TEXT_LIMIT = 1024, 4096
+
+
+class Broadcast(StatesGroup):
+    waiting = State()           # чекаємо пост від адміна
+    confirm = State()           # прев'ю показано, чекаємо «Розіслати» / «Скасувати»
+
+
+_broadcast: dict | None = None  # поточна розсилка: {"stop": Event, "task": Task}; None — розсилки немає
+_bc_albums: dict[tuple[int, str], dict] = {}
+
+
+def broadcast_running() -> bool:
+    return _broadcast is not None
+
+
+def _utf16_len(text: str | None) -> int:
+    """Ліміти Telegram рахуються в UTF-16: емодзі — 2 символи."""
+    return len((text or "").encode("utf-16-le")) // 2
+
+
+def build_post(messages: list[Message]) -> tuple[dict | None, str]:
+    """Повідомлення(я) адміна → пост {kind, photos, text} або (None, причина). text — HTML (html_text зберігає
+    жирний, курсив, посилання тощо). Для альбому підпис береться з першого повідомлення, що його має."""
+    messages = sorted(messages, key=lambda m: m.message_id)
+    if len(messages) > 1 or messages[0].photo:
+        photos, caption, plain = [], None, ""
+        for m in messages:
+            if not m.photo:
+                return None, "В альбомі підтримуються лише фото (без відео та файлів)."
+            photos.append(m.photo[-1].file_id)               # найбільший розмір
+            if caption is None and m.caption:
+                caption, plain = m.html_text, m.caption
+        if len(photos) > 10:
+            return None, "В альбомі не може бути більше 10 фото."
+        if _utf16_len(plain) > CAPTION_LIMIT:
+            return None, f"Підпис задовгий: {_utf16_len(plain)} символів, ліміт Telegram — {CAPTION_LIMIT}."
+        return {"kind": "album" if len(photos) > 1 else "photo", "photos": photos, "text": caption or ""}, ""
+    m = messages[0]
+    if m.text:
+        if _utf16_len(m.text) > TEXT_LIMIT:
+            return None, f"Текст задовгий: {_utf16_len(m.text)} символів, ліміт Telegram — {TEXT_LIMIT}."
+        return {"kind": "text", "photos": [], "text": m.html_text}, ""
+    return None, "Підтримуються: текст, одне фото або альбом фото (2–10) з підписом."
+
+
+async def send_post(bot: Bot, chat_id: int, post: dict) -> None:
+    """Надсилає пост одному чату: альбом — send_media_group (підпис лише на першому фото), фото — send_photo,
+    текст — send_message. Форматування — HTML."""
+    text = post["text"] or None
+    if post["kind"] == "album":
+        media = [InputMediaPhoto(media=file_id, caption=text if i == 0 else None, parse_mode=ParseMode.HTML)
+                 for i, file_id in enumerate(post["photos"])]
+        await bot.send_media_group(chat_id, media)
+    elif post["kind"] == "photo":
+        await bot.send_photo(chat_id, post["photos"][0], caption=text, parse_mode=ParseMode.HTML)
+    else:
+        await bot.send_message(chat_id, text, parse_mode=ParseMode.HTML)
+
+
+def post_label(post: dict) -> str:
+    return {"album": f"альбом із {len(post['photos'])} фото" + (" + підпис" if post["text"] else ""),
+            "photo": "фото" + (" + підпис" if post["text"] else ""), "text": "текст"}[post["kind"]]
+
+
+async def collect_broadcast_parts(message: Message, on_ready) -> None:
+    """Одне повідомлення — одразу on_ready([його]). Альбом: Telegram шле кожне фото окремим повідомленням з однаковим
+    media_group_id, тому збираємо частини й викликаємо on_ready ОДИН раз, коли BROADCAST_ALBUM_WAIT с після
+    останньої частини нічого нового немає. Сортування за message_id робить build_post."""
+    if not message.media_group_id:
+        await on_ready([message])
+        return
+    key = (message.chat.id, str(message.media_group_id))
+    loop = asyncio.get_running_loop()
+    entry = _bc_albums.get(key)
+    if entry is None:
+        entry = _bc_albums[key] = {"msgs": {}, "ts": loop.time()}
+
+        async def finalize() -> None:
+            try:
+                while True:
+                    remaining = entry["ts"] + BROADCAST_ALBUM_WAIT - loop.time()
+                    if remaining <= 0:
+                        break
+                    await asyncio.sleep(remaining)
+                done = _bc_albums.pop(key, None)
+                if done:
+                    await on_ready(list(done["msgs"].values()))
+            except Exception:
+                _bc_albums.pop(key, None)
+                log.exception("Помилка збору альбому для розсилки")
+
+        entry["task"] = asyncio.create_task(finalize())
+    entry["msgs"][message.message_id] = message
+    entry["ts"] = loop.time()
+
+
+def broadcast_kb(draft_id: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text="✅ Розіслати", callback_data=f"bc:go:{draft_id}"),
+        InlineKeyboardButton(text="❌ Скасувати", callback_data=f"bc:no:{draft_id}"),
+    ]])
+
+
+STOP_KB = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="⏹ Зупинити розсилку", callback_data="bc:stop")]])
+
+
+@router.message(Command("broadcast"), F.from_user.id == ADMIN_ID)
+async def cmd_broadcast(message: Message, state: FSMContext, db: Database) -> None:
+    """Розсилка всім користувачам бота:  /broadcast → надсилаєте пост → прев'ю → підтвердження."""
+    if broadcast_running():
+        await message.answer("⏳ Розсилка вже триває. Дочекайтесь звіту або зупиніть її: /stopbroadcast")
+        return
+    total = len(await dbrun(db.broadcast_recipients))
+    await state.set_state(Broadcast.waiting)
+    await message.answer(
+        "📣 <b>Розсилка</b>\n\n"
+        "Надішліть пост, який отримають усі, хто запускав бота (зараз: <b>{}</b>, включно з вами):\n"
+        "• <b>текст</b> — звичайне повідомлення;\n"
+        "• <b>одне фото</b> з підписом;\n"
+        "• <b>альбом фото</b> (2–10) з підписом — він піде сіткою, а текст буде під нею.\n\n"
+        "Жирний шрифт, курсив, посилання й емодзі збережуться. "
+        "Підпис — до {} символів, текст — до {}.\n"
+        "Перед відправкою я покажу прев'ю. Скасувати: /cancel".format(total, CAPTION_LIMIT, TEXT_LIMIT))
+
+
+@router.message(Command("stopbroadcast"), F.from_user.id == ADMIN_ID)
+async def cmd_stopbroadcast(message: Message) -> None:
+    if not broadcast_running():
+        await message.answer("Зараз розсилка не виконується.")
+        return
+    _broadcast["stop"].set()
+    await message.answer("⏹ Зупиняю розсилку… Звіт надійде за мить.")
+
+
+def _fmt_duration(seconds: float) -> str:
+    seconds = int(seconds)
+    return f"{seconds // 60} хв {seconds % 60} с" if seconds >= 60 else f"{seconds} с"
+
+
+async def deliver(bot: Bot, chat_id: int, post: dict, errors: dict) -> str:
+    """Надсилає пост одному користувачу. Повертає 'ok' | 'blocked' | 'failed'.
+    TelegramRetryAfter — чекаємо e.retry_after і повторюємо; TelegramForbiddenError — користувач заблокував бота."""
+    attempts = 0
+    while True:
+        try:
+            await send_post(bot, chat_id, post)
+            return "ok"
+        except TelegramRetryAfter as exc:
+            attempts += 1
+            if attempts > BROADCAST_MAX_RETRIES:
+                errors["flood-wait: не вдалося пробитись"] = errors.get("flood-wait: не вдалося пробитись", 0) + 1
+                return "failed"
+            log.warning("Розсилка: flood-wait %s с (chat %s)", exc.retry_after, chat_id)
+            await asyncio.sleep(exc.retry_after)
+        except TelegramForbiddenError:
+            return "blocked"
+        except TelegramNetworkError as exc:                 # збій мережі / таймаут — кілька спроб із паузою
+            attempts += 1
+            if attempts > 3:
+                key = f"мережа: {exc.__class__.__name__}"
+                errors[key] = errors.get(key, 0) + 1
+                return "failed"
+            await asyncio.sleep(1.5 * attempts)
+        except TelegramAPIError as exc:                     # напр. «chat not found» — повторювати марно
+            key = (getattr(exc, "message", None) or str(exc)).split("\n")[0][:80]      # без службового префікса aiogram
+            errors[key] = errors.get(key, 0) + 1
+            return "failed"
+        except Exception as exc:                            # одна несподівана помилка не повинна обірвати всю розсилку
+            log.exception("Розсилка: несподівана помилка (chat %s)", chat_id)
+            key = f"помилка: {exc.__class__.__name__}"
+            errors[key] = errors.get(key, 0) + 1
+            return "failed"
+
+
+async def run_broadcast(bot: Bot, db: Database, admin_chat: int, progress: Message | None, post: dict,
+                        recipients: list[int], stop: asyncio.Event) -> None:
+    """Розсилка у фоновій задачі: пауза BROADCAST_DELAY між отримувачами, облік доставлених / заблокованих / помилок,
+    періодичне оновлення прогресу й підсумковий звіт адміну."""
+    global _broadcast
+    started = time.monotonic()
+    ok = blocked = failed = done = 0
+    blocked_ids: list[int] = []
+    errors: dict[str, int] = {}
+    delay = BROADCAST_DELAY * max(1, len(post["photos"]))   # альбом із N фото = N повідомлень для лімітів Telegram
+    last_edit = started
+    try:
+        for uid in recipients:
+            if stop.is_set():
+                break
+            result = await deliver(bot, uid, post, errors)
+            done += 1
+            if result == "ok":
+                ok += 1
+            elif result == "blocked":
+                blocked += 1
+                blocked_ids.append(uid)
+            else:
+                failed += 1
+            now = time.monotonic()
+            if progress and (done % 25 == 0 or now - last_edit >= 5) and done < len(recipients):
+                last_edit = now
+                try:
+                    await progress.edit_text(f"📤 Розсилка: <b>{done}/{len(recipients)}</b>\n"
+                                             f"✅ {ok} · 🚫 {blocked} · ⚠️ {failed}", reply_markup=STOP_KB)
+                except TelegramAPIError:
+                    pass
+            await asyncio.sleep(delay)
+    except Exception:
+        log.exception("Розсилку перервано через помилку")
+    finally:
+        try:
+            await dbrun(db.mark_blocked, blocked_ids)
+        except Exception:
+            log.exception("Не вдалося позначити заблокованих")
+        stopped = stop.is_set() and done < len(recipients)
+        lines = [("⏹ <b>Розсилку зупинено</b>" if stopped else "📣 <b>Розсилку завершено</b>"), "",
+                 f"👥 Отримувачів у списку: <b>{len(recipients)}</b>" + (f" (оброблено {done})" if done != len(recipients) else ""),
+                 f"✅ Доставлено: <b>{ok}</b>",
+                 f"🚫 Заблокували бота: <b>{blocked}</b>" + (" — позначені, у наступних розсилках пропускатимуться" if blocked else ""),
+                 f"⚠️ Помилки: <b>{failed}</b>"]
+        if errors:
+            top = sorted(errors.items(), key=lambda kv: -kv[1])[:3]
+            lines.append("   " + "; ".join(f"{esc(k)} ×{v}" for k, v in top))
+        lines.append(f"⏱ Тривалість: {_fmt_duration(time.monotonic() - started)}")
+        log.info("Розсилка: усього %s, доставлено %s, заблоковано %s, помилок %s", len(recipients), ok, blocked, failed)
+        _broadcast = None                                   # звільняємо слот до звіту: адмін одразу може запускати наступну
+        try:
+            if progress:
+                await progress.edit_reply_markup(reply_markup=None)
+        except TelegramAPIError:
+            pass
+        try:
+            await bot.send_message(admin_chat, "\n".join(lines))
+        except TelegramAPIError:
+            log.exception("Не вдалося надіслати звіт про розсилку")
+
+
+# ======================================================================
 # АДМІНКА КАТАЛОГУ НА FSM: покрокове додавання / редагування товарів, фото — на ImgBB.
 # Усі обробники нижче — після звичайних команд, щоб команди (/products, /cancel …) працювали і під час діалогу.
 # Стан діалогу зберігається в пам'яті (MemoryStorage): після перезапуску бота незавершений діалог скидається.
@@ -2252,6 +2639,8 @@ async def cmd_cancel(message: Message, state: FSMContext) -> None:
         return
     await state.clear()
     await message.answer("❌ Скасовано. Нічого не змінено.")
+    if broadcast_running():
+        await message.answer("ℹ️ Розсилка, що вже триває, не скасовується цією командою. Зупинити її: /stopbroadcast")
 
 
 @router.message(Command("editproduct"), F.from_user.id == ADMIN_ID)
@@ -2597,6 +2986,94 @@ async def _process_order(message: Message, bot: Bot, db: Database, scheduler: Sc
 
 
 # ----------------------------------------------------------------------
+# Розсилка: прийом поста, прев'ю, підтвердження (обробники станів — після звичайних команд)
+# ----------------------------------------------------------------------
+@router.message(StateFilter(Broadcast.waiting, Broadcast.confirm), F.from_user.id == ADMIN_ID)
+async def on_broadcast_post(message: Message, state: FSMContext, bot: Bot, db: Database) -> None:
+    """Приймає пост (текст / фото / альбом). Новий пост у стані підтвердження ЗАМІНЮЄ чернетку."""
+    if message.text and message.text.startswith("/"):
+        await message.answer("Це схоже на команду. Надішліть пост для розсилки або /cancel.")
+        return
+
+    async def ready(messages: list[Message]) -> None:
+        post, problem = build_post(messages)
+        if post is None:
+            await message.answer(f"⚠️ {problem}\nНадішліть інший пост або /cancel.")
+            return
+        recipients = await dbrun(db.broadcast_recipients)
+        if not recipients:
+            await state.clear()
+            await message.answer("Немає кому розсилати: в базі ще немає користувачів.")
+            return
+        try:                                                # прев'ю — це справжнє відправлення, тож заодно перевіряє розмітку
+            await send_post(bot, message.chat.id, post)
+        except TelegramAPIError as exc:
+            await message.answer(f"⚠️ Telegram не прийняв цей пост: {esc(getattr(exc, 'message', None) or str(exc))}\n"
+                                 "Перевірте форматування й надішліть ще раз або /cancel.")
+            return
+        draft_id = secrets.token_hex(4)
+        await state.set_state(Broadcast.confirm)
+        await state.update_data(post=post, draft_id=draft_id)
+        await message.answer(
+            f"👆 Так виглядатиме розсилка ({post_label(post)}).\n"
+            f"Отримувачів: <b>{len(recipients)}</b>. Розіслати всім?\n"
+            "<i>Щоб змінити пост — просто надішліть новий.</i>",
+            reply_markup=broadcast_kb(draft_id))
+
+    await collect_broadcast_parts(message, ready)
+
+
+@router.callback_query(F.data.startswith("bc:"), F.from_user.id == ADMIN_ID)
+async def on_broadcast_button(callback: CallbackQuery, state: FSMContext, bot: Bot, db: Database) -> None:
+    global _broadcast
+    action, _, arg = callback.data[3:].partition(":")
+    msg = callback.message
+
+    if action == "stop":
+        if broadcast_running():
+            _broadcast["stop"].set()
+            await callback.answer("Зупиняю…")
+        else:
+            await callback.answer("Розсилка вже завершена.")
+        return
+
+    data = await state.get_data()
+    if await state.get_state() != Broadcast.confirm.state or data.get("draft_id") != arg:
+        await callback.answer("Ця чернетка вже неактуальна (її замінено, скасовано або надіслано).", show_alert=True)
+        try:
+            await msg.edit_reply_markup(reply_markup=None)
+        except TelegramAPIError:
+            pass
+        return
+
+    if action == "no":
+        await state.clear()
+        await callback.answer("Скасовано")
+        await msg.edit_text("❌ Розсилку скасовано. Нічого не надіслано.")
+        return
+
+    if action == "go":
+        if broadcast_running():
+            await callback.answer("Розсилка вже триває.", show_alert=True)
+            return
+        stop = asyncio.Event()
+        _broadcast = {"stop": stop, "task": None}           # слот займаємо СИНХРОННО — подвійний тап не запустить дві розсилки
+        post = data["post"]
+        await state.clear()
+        recipients = await dbrun(db.broadcast_recipients)
+        await callback.answer("Розсилку запущено")
+        try:
+            await msg.edit_text(f"🚀 Розсилку запущено: <b>{len(recipients)}</b> отримувачів ({post_label(post)}).\n"
+                                "Звіт надійде після завершення.", reply_markup=STOP_KB)
+        except TelegramAPIError:
+            pass
+        _broadcast["task"] = asyncio.create_task(run_broadcast(bot, db, msg.chat.id, msg, post, recipients, stop))
+        return
+
+    await callback.answer()
+
+
+# ----------------------------------------------------------------------
 # HTTP-API для Mini App (працює в одному процесі з ботом)
 # ----------------------------------------------------------------------
 def webapp_origin() -> str:
@@ -2681,6 +3158,7 @@ async def api_state(request: web.Request) -> web.Response:
     uid = request_auth(request)
     rate_limit(uid, "state")
     await dbrun(db.ensure_user, uid)
+    await record_activity(db, uid)
     return web.json_response(await state_payload(db, uid))
 
 
@@ -2690,6 +3168,7 @@ async def api_spin(request: web.Request) -> web.Response:
     data = await read_json(request)
     uid = request_auth(request, data)
     rate_limit(uid, "spin")
+    await record_activity(db, uid)
 
     # Приз обирає СЕРВЕР за вагами — клієнт на результат вплинути не може
     code = secrets.SystemRandom().choices(list(PRIZES), weights=[p["weight"] for p in PRIZES.values()])[0]   # CSPRNG: призи непередбачувані
@@ -2717,6 +3196,7 @@ async def api_orders(request: web.Request) -> web.Response:
     db: Database = request.app["db"]
     uid = request_auth(request)
     rate_limit(uid, "orders")
+    await record_activity(db, uid)
     rows = await dbrun(db.get_user_orders, uid, 20)
     products = await dbrun(db.get_products_map)
     return web.json_response({"ok": True, "orders": [order_view(r, products) for r in rows]})
@@ -2727,6 +3207,7 @@ async def api_track(request: web.Request) -> web.Response:
     db: Database = request.app["db"]
     uid = request_auth(request)
     rate_limit(uid, "track")
+    await record_activity(db, uid)
     ttn = re.sub(r"\s+", "", request.query.get("ttn", ""))
     if not TTN_RE.fullmatch(ttn):
         raise web.HTTPBadRequest(text="bad ttn")
@@ -2770,7 +3251,7 @@ class RateLimiter:
 
 
 RATE = RateLimiter(COUPON_HITS)
-API_LIMITS = {"state": 40, "orders": 20, "track": 10, "spin": 20, "cart": 120}     # запитів за хвилину на користувача
+API_LIMITS = {"state": 40, "orders": 20, "track": 10, "spin": 20, "cart": 120, "ping": 12}     # запитів за хвилину на користувача
 
 
 def rate_limit(uid: int, action: str) -> None:
@@ -2788,11 +3269,25 @@ async def api_coupon(request: web.Request) -> web.Response:
     uid = request_auth(request)
     if not coupon_rate_ok(uid):
         return web.json_response({"ok": False, "error": "rate"}, headers={"Cache-Control": "no-store"})
+    await record_activity(db, uid)
     status, row = await dbrun(db.check_coupon, request.query.get("code", ""), uid)
     if status != "ok":
         return web.json_response({"ok": False, "error": status}, headers={"Cache-Control": "no-store"})
     return web.json_response({"ok": True, "code": row["code"], "kind": row["kind"], "value": row["value"]},
                              headers={"Cache-Control": "no-store"})
+
+
+async def api_ping(request: web.Request) -> web.Response:
+    """POST /api/ping — «я тут». Mini App шле його раз на 60 с, поки вкладка активна; сервер оновлює last_seen_at.
+    Автентифікація — як в усіх API: підпис посилання (X-Uid / X-Sig) + якщо Telegram передав initData (X-Tg-Init-Data),
+    його HMAC-підпис і свіжість auth_date перевіряються і мають належати тому самому користувачу.
+    (REQUIRE_INIT_DATA=1 робить initData обов'язковим.) Тіло запиту необов'язкове."""
+    db: Database = request.app["db"]
+    data = await read_json(request) if getattr(request, "can_read_body", True) else {}
+    uid = request_auth(request, data)
+    rate_limit(uid, "ping")
+    await record_activity(db, uid, force=True)             # без тротлінгу: це і є «живий» сигнал
+    return web.json_response({"ok": True})
 
 
 async def api_cart(request: web.Request) -> web.Response:
@@ -2802,6 +3297,7 @@ async def api_cart(request: web.Request) -> web.Response:
     data = await read_json(request)
     uid = request_auth(request, data)
     rate_limit(uid, "cart")
+    await record_activity(db, uid)
     try:
         count = max(0, min(int(data.get("count", 0)), 99))
     except (TypeError, ValueError):
@@ -2828,6 +3324,7 @@ async def start_http_server(db: Database, scheduler: Scheduler) -> web.AppRunner
     app.router.add_get("/api/coupon", api_coupon)
     app.router.add_post("/api/spin", api_spin)
     app.router.add_post("/api/cart", api_cart)
+    app.router.add_post("/api/ping", api_ping)
     # access_log=None: інакше кожен запит (з uid та sig в URL) потрапляв би в логи сервера/Render
     runner = web.AppRunner(app, access_log=None)
     await runner.setup()
